@@ -25,6 +25,7 @@
 #define IDC_REMEMBER 4121
 #define IDC_EDITS_LABEL 4122
 #define IDC_EDITS_HINT 4123
+#define IDC_DICTATE 4124
 #define IDC_MASTER 4200
 #define IDC_MANUAL 4201
 #define IDC_ORDER 4202
@@ -59,6 +60,7 @@
 #include "host.h"
 #include "assist.h"
 #include "boundary.h"
+#include "voice_client.h"
 #include <functional>
 
 namespace mori::win {
@@ -74,6 +76,17 @@ public:
     using Writer = std::function<void(const Edit&)>;
     using Changed = std::function<void()>;
     using Expand = std::function<bool(WindowText&)>;
+    // Only Pad supplies this capability. A preview request targets a
+    // specific voice draft and can never use the document writer.
+    struct Dictation {
+        std::function<bool()> eligible,start;
+        std::function<void()> stop,cancel;
+        std::function<std::optional<voice::Result>()> poll;
+        std::function<Text(const voice::Result&,Context)> format;
+        std::function<bool()> preview;
+        std::vector<Text> preserve;
+        bool modelTrial;
+    };
     Desk();
     ~Desk();
     Desk(const Desk&) = delete;
@@ -81,7 +94,8 @@ public:
     // Key::cancel opens settings. Key::tab opens completion. The other
     // entry points are reparse, synonyms, translate and review (F6-F9).
     bool open(HWND owner, Session&, WindowText snapshot, Key, Writer, Changed = {}, Expand = {},
-              std::optional<assist::Action> initial = {},std::optional<assist::ReviewPreview> marker = {});
+              std::optional<assist::Action> initial = {},std::optional<assist::ReviewPreview> marker = {},
+              Dictation dictation = {});
     void close();
     HWND hwnd() const;
     bool owns(HWND) const;

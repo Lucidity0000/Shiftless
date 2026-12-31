@@ -44,7 +44,9 @@ void App::initRoom(int i) {
         if (!ptr->create(window,firstEditor+i)) return;
         SendMessageW(ptr->hwnd(),EM_SETBKGNDCOLOR,0,rgb(white));
         state.host=std::move(ptr);
+        initVoice(i);
     }
+    resetVoice(i);
     state.history.clear();state.lastGeneration=0;state.resume=preset.mode;
     auto policy=i==Protection ? guards[1] : Policy{};
     if (!state.semantic) state.host->configure({preset.mode},policy,true);
@@ -54,6 +56,7 @@ void App::initRoom(int i) {
     if (i==Proof) state.host->key({Key::review});
 }
 void App::selectRoom(int i) {
+    speech().cancel();
     closeDesk();
     live().clearPending();
     if (!states[i].host) initRoom(i);
@@ -106,6 +109,7 @@ void App::remember() {
     }
 }
 void App::setPolicy(int index) {
+    speech().cancel();
     auto& s=states[room];s.history.clear();
     // A blocked test never inherits text from a previously inspected field.
     live().reset(live().options(),guards[index],live().options().zhuyin ? L"su3cl3 teh (" : L"nihao teh (");
@@ -159,6 +163,7 @@ void App::replay(const Case& item) {
     if (room!=Experiment) return;
     auto& s=states[room];
     s.history.clear();s.semantic=false;s.resume=Mode::writing;
+    resetVoice(room);
     live().configure({Mode::literal},{},false);
     live().reset(item.options,item.policy,item.left,item.selected,item.right);
     size_t index=0;
@@ -266,22 +271,29 @@ void App::drawEditor(Canvas& c) {
         c.label({b.x+34,b.y,b.w-35,b.h},toolNames[i],col<105?12:13,gate?muted:hot(id)?teal:sub,500);
     }
     const int qy=bottom+10;
-    c.label({mx,qy,mw-125,33},L"Try a sequence",16,ink,600);
-    button(c,{mx+mw-123,qy,123,33},SeeCases,L"All scenarios",Icon::flask,false,true);
-    int sampleHeight=(h-pad-qy-37)/3;
-    c.box({mx,qy+37,mw,3*sampleHeight},11,white,fine);
-    for(int i=0;i<3;++i) {
-        const int id=SampleId+i;
-        Box b{mx+1,qy+38+i*sampleHeight,mw-2,sampleHeight-2};
-        if (i) c.rule(mx+16,b.y-1,mw-32);
-        if (hot(id)) c.box(b.inset(2,1),7,light);
-        track(id,b);
-        auto sample=sampleFor(room,i,o);int x=b.x+14,y=b.y+b.h/2;
-        c.box({x,y-12,24,24},7,hot(id)?teal:light);
-        c.icon(Icon::play,x+5,y-7,14,hot(id)?white:teal);
-        int sw=std::min(183,b.w*38/100);
-        c.label({x+35,b.y,sw-38,b.h},sample.title,13,ink,600);
-        c.label({x+sw+3,b.y,b.w-sw-27,b.h},visible(sample.raw),13,sub,400,0,true);
+    if (speech().active()) drawVoice(c,qy);
+    else {
+        c.label({mx,qy,mw-346,33},mw<470 ? L"Samples" : L"Try a sequence",16,ink,600);
+        const bool enabled=voiceAllowed();
+        button(c,{mx+mw-333,qy,83,32},enabled?VoiceStart:0,L"Voice",Icon::mic);
+        button(c,{mx+mw-245,qy,77,32},enabled?VoiceSpell:0,L"Spell",Icon::type);
+        button(c,{mx+mw-163,qy,33,32},enabled?VoiceSetup:0,L"",Icon::sliders);
+        button(c,{mx+mw-123,qy,123,33},SeeCases,L"All scenarios",Icon::flask,false,true);
+        int sampleHeight=(h-pad-qy-37)/3;
+        c.box({mx,qy+37,mw,3*sampleHeight},11,white,fine);
+        for(int i=0;i<3;++i) {
+            const int id=SampleId+i;
+            Box b{mx+1,qy+38+i*sampleHeight,mw-2,sampleHeight-2};
+            if (i) c.rule(mx+16,b.y-1,mw-32);
+            if (hot(id)) c.box(b.inset(2,1),7,light);
+            track(id,b);
+            auto sample=sampleFor(room,i,o);int x=b.x+14,y=b.y+b.h/2;
+            c.box({x,y-12,24,24},7,hot(id)?teal:light);
+            c.icon(Icon::play,x+5,y-7,14,hot(id)?white:teal);
+            int sw=std::min(183,b.w*38/100);
+            c.label({x+35,b.y,sw-38,b.h},sample.title,13,ink,600);
+            c.label({x+sw+3,b.y,b.w-sw-27,b.h},visible(sample.raw),13,sub,400,0,true);
+        }
     }
     // Inspector. The host already removed the bounded context for denied fields.
     const int iw=w-rx-pad, ix=rx+17, inner=iw-34;

@@ -23,7 +23,7 @@ constexpr Color ink=0x182D2D, sub=0x526866, muted=0x627573, fine=0xDCE5E3, line=
     orange=0x99611E, red=0xB63A36, paleRed=0xFDECEA, violet=0x6C568D, none=0xffffffff;
 inline COLORREF rgb(Color c) {return RGB((c>>16)&255,(c>>8)&255,c&255);}
 enum class Icon {type, flask, speed, globe, chat, document, code, book, person, shield, layers,
-    play, next, chevron, refresh, close, plus, trash, down, check, arrow, save, help, search, clock, pause, left, sliders};
+    play, next, chevron, refresh, close, plus, trash, down, check, arrow, save, help, search, clock, pause, left, sliders,mic};
 struct Fonts {
     int dpi=96;
     int px(int n) const {return MulDiv(n,dpi,96);}
@@ -127,6 +127,9 @@ public:
             stroke({{2,16},{12,21},{22,16}});break;
         case Icon::play:{Point triangle[]={{6,3},{20,12},{6,21}};g.FillPolygon(&brush,triangle,3);break;}
         case Icon::pause:g.FillRectangle(&brush,5,4,5,16);g.FillRectangle(&brush,14,4,5,16);break;
+        case Icon::mic:g.DrawArc(&p,8,2,8,8,180,180);g.DrawArc(&p,8,7,8,8,0,180);
+            stroke({{8,6},{8,11}});stroke({{16,6},{16,11}});g.DrawArc(&p,4,3,16,16,0,180);
+            stroke({{12,19},{12,22}});stroke({{9,22},{15,22}});break;
         case Icon::next:stroke({{5,4},{16,12},{5,20},{5,4}});stroke({{19,4},{19,20}});break;
         case Icon::refresh:g.DrawArc(&p,3,3,18,18,-142,278);stroke({{4,3},{4,8},{9,8}});break;
         case Icon::check:stroke({{4,12},{10,18},{20,6}});break;

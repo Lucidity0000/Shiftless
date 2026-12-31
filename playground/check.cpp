@@ -21,6 +21,80 @@ int App::test() {
         }
         return false;
     };
+    // The hidden controller never opens a helper or a microphone. Keep the
+    // actual controls, notifications, session bridge and native undo stack.
+    auto receive=[&](voice::Kind kind,View text) {
+        if (!speech().receive(live().session_,kind,text,L"en").empty()) return false;
+        voiceLayout();
+        return true;
+    };
+    auto key=[&](HWND child,UINT msg,WPARAM vk,LPARAM flags=0) {
+        MSG input{};
+        input.hwnd=child;input.message=msg;input.wParam=vk;input.lParam=flags;
+        return keydown(input);
+    };
+    auto& v=speech();
+    if (v.profile.application()!=L"shiftlessplayground.exe" || !v.profile.aliases().empty() ||
+        v.profile.learning || v.profile.shortcutEnabled) return 80;
+    live().reset({},{},L"Hello ",L"team",L"!");
+    auto editor=live().hwnd();
+    v.profile.learning=true;
+    if (!click(VoiceStart) || !v.recording() || !receive(voice::Kind::partial,L"partial sample") ||
+        !v.status().ends_with(L"partial sample") || live().snapshot().selected!=L"team") return 81;
+    if (!click(VoiceStop) || v.recording() || !receive(voice::Kind::final,L"May") ||
+        !v.reviewing() || v.transcript()!=L"May" || getText(editor)!=L"Hello team!") return 82;
+    SetWindowTextW(v.preview,L"Mae");
+    if (!receive(voice::Kind::final,L"duplicate") || !click(VoiceInsert) || v.active() ||
+        getText(editor)!=L"Hello Mae!" || live().snapshot().position!=10 ||
+        !getText(v.preview).empty() || v.profile.preferences().size()!=1) return 83;
+    remember();
+    for (const auto& event:states[room].history)
+        for (const auto* word:{L"partial sample",L"May",L"Mae",L"duplicate"})
+            if (event.action.find(word)!=Text::npos) return 84;
+    if (!SendMessageW(editor,EM_UNDO,0,0) || getText(editor)!=L"Hello team!" ||
+        !v.profile.preferences().empty() || SendMessageW(editor,EM_CANUNDO,0,0)) return 85;
+    if (!click(VoiceStart) || !receive(voice::Kind::partial,L"discard") || !click(VoiceDiscard) ||
+        !receive(voice::Kind::final,L"late") || v.active() || !getText(v.preview).empty()) return 86;
+    if (!click(VoiceStart) || !receive(voice::Kind::final,L"new")) return 87;
+    SendMessageW(editor,EM_SETSEL,0,1);
+    SendMessageW(editor,EM_SETSEL,6,10);
+    if (v.active() || !getText(v.preview).empty() || getText(editor)!=L"Hello team!") return 88;
+    if (!click(VoiceStart) || !receive(voice::Kind::final,L"move")) return 89;
+    if (!click(EnvironmentId+int(Chat)) || v.active() || speech().profile.learning) return 90;
+    selectRoom(Multilingual);
+    if (!speech().profile.learning || getText(editor)!=L"Hello team!") return 91;
+    if (!click(VoiceStart)) return 92;
+    SendMessageW(editor,WM_CHAR,L'X',1);
+    if (v.active() || getText(editor)!=L"Hello X!") return 93;
+    if (!click(VoiceStart)) return 94;
+    SendMessageW(editor,EM_SETREADONLY,TRUE,0);
+    if (v.active() || !receive(voice::Kind::final,L"late") || getText(editor)!=L"Hello X!") return 95;
+    for (auto mode:{Mode::literal,Mode::incognito}) {
+        live().reset({mode},{},L"sample");
+        command(VoiceStart);
+        if (v.active() || click(VoiceStart) || click(VoiceSetup) || click(VoiceSpell)) return 96;
+    }
+    if (!click(Reset) || v.profile.learning) return 97;
+    live().reset({},{},L"Hello ",L"May",L"!");
+    if (!click(VoiceSpell) || !v.spelling() || !click(VoiceStop) ||
+        !receive(voice::Kind::final,L"M A E") || v.transcript()!=L"Mae") return 98;
+    if (!key(v.preview,WM_KEYDOWN,VK_RETURN) ||
+        !key(editor,WM_KEYDOWN,VK_RETURN,1L<<30) || getText(editor)!=L"Hello Mae!") return 99;
+    key(editor,WM_KEYUP,VK_RETURN);
+    live().reset({},{},L"");
+    if (!v.profile.setAlias(L"shift less",L"Shiftless",Mode::writing,v.profile.application())) return 100;
+    v.profile.shortcutEnabled=true;
+    voiceCommand(VoiceStart,true);
+    if (!v.holding() || !key(editor,WM_KEYUP,v.profile.shortcut) || v.recording() ||
+        !receive(voice::Kind::final,L"shift less") || v.transcript()!=L"Shiftless.") return 101;
+    SendMessageW(v.preview,EM_SETSEL,0,9);
+    if (!v.respell() || !key(editor,WM_KEYDOWN,VK_ESCAPE) ||
+        v.transcript()!=L"Shiftless." || !key(v.preview,WM_KEYDOWN,VK_ESCAPE) ||
+        v.active() || !getText(editor).empty()) return 102;
+    v.profile.insertOnRelease=true;
+    if (!click(VoiceStart) || !click(VoiceStop) || !receive(voice::Kind::final,L"looks good")) return 103;
+    voiceTick();
+    if (v.active() || getText(editor)!=L"Looks good." || !click(Reset) || !v.profile.aliases().empty()) return 104;
     if (!click(Clear) || !click(SampleId) || getText(live().hwnd())!=L"Hello こんにちは、你好！") return 11;
     if (!click(SampleId+1) || !getText(live().hwnd()).ends_with(L"I think 我们可以。")) return 25;
     if (!click(Clear) || !click(ZhuyinInput) || !live().options().zhuyin || !click(SampleId) ||
@@ -69,8 +143,9 @@ int App::test() {
     }
     selectRoom(Protection);
     for (int i=1;i<6;++i) {
-        setPolicy(i);command(SampleId);
-        if(live().snapshot().position || live().panel().visible()) return 15;
+        setPolicy(i);command(SampleId);command(VoiceStart);
+        if (live().snapshot().position || live().panel().visible() || speech().active() ||
+            click(VoiceStart) || click(VoiceSetup) || click(VoiceSpell)) return 15;
     }
     if (!click(Nav+int(Library)) || page!=Library || !click(RunAll)) return 16;
     while(!queued.empty()) advanceRun();

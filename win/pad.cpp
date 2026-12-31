@@ -1,6 +1,8 @@
 #include "resource.h"
 #include "host.h"
 #include "manage.h"
+#include "pad_alias.h"
+#include "pad_voice.h"
 #include "ranker.h"
 #include "settings.h"
 #if MORI_WITH_LLM
@@ -8,6 +10,7 @@
 #include "desk.h"
 #include "markers.h"
 #include "models.h"
+#include "pad_review.h"
 #include <commctrl.h>
 #endif
 #include <richedit.h>
@@ -26,6 +29,7 @@ constexpr int Toggle=100, Reset=101, MenuButton=102, ToolsButton=103, First=110,
 enum Command {Writing=200,Chat,Code,Private,Zhuyin,Simplified,Taiwan,HongKong,
               Spacing,Automatic,Remember,Shared,NewWord,Forget,ToolsSettings,
               Conversion,Spelling,Punctuation,Pairing,Adaptive,Dictionary,Shortcuts,ModelSettings,
+              HoldVoice,SpellVoice,VoiceDictionary,
               ToolFirst=250,ExampleFirst=300};
 #if MORI_WITH_LLM
 constexpr auto padTitle=L"Shiftless Pad · LLM   ·   English  /  日本語  /  中文";
@@ -94,13 +98,17 @@ class Pad {
     Session session{lex};
     Ranker ranker;
     Settings settings;
+    PadVoice speech;
 #if MORI_WITH_LLM
+    voice::Client instructionClient;
+    std::optional<voice::Result> testInstruction;
     Desk desk;
     assist::BoundaryReview review;
     HWND toolsButton{};
     RECT completionArea{};
     uint64_t completionGeneration=0;
     bool hasModel=false;
+    bool voiceReview=false,modelTrial=false;
     CHARRANGE openingRange{};
 #endif
     Options regular;
@@ -115,7 +123,8 @@ class Pad {
     int dpi=96,example=-1,ticks=0;
     bool active=true,changing=false,foreground=true;
     uint64_t submitted=0;
-    WNDPROC original{};
+    WNDPROC original{},previewProc{};
+    bool composing=false,previewComposing=false;
     int px(int value) const {return MulDiv(value,dpi,96);}
     Text sample(int id) const {
         if (id==2) return Text(examples[id])+commandName(Key::translate,session.options());
@@ -123,7 +132,26 @@ class Pad {
     }
     static LRESULT CALLBACK editProc(HWND hwnd, UINT msg, WPARAM w, LPARAM l) {
         auto* self=reinterpret_cast<Pad*>(GetWindowLongPtrW(hwnd,GWLP_USERDATA));
+        const bool preview=hwnd==self->speech.preview;
+        auto& composing=preview ? self->previewComposing : self->composing;
+        if (msg==WM_IME_STARTCOMPOSITION) composing=true;
+        if (msg==WM_IME_ENDCOMPOSITION || msg==WM_KILLFOCUS) composing=false;
+        if (self->speech.active()) {
+            // Invalidate on the event itself. Returning to the same field,
+            // contents or caret before the next poll cannot revive a request.
+            if (msg==WM_KILLFOCUS && !self->speech.contains(HWND(w)) && !self->voiceDialog(HWND(w)))
+                self->speech.cancel();
+            if (!preview) switch (msg) {
+            case WM_CHAR:case WM_IME_STARTCOMPOSITION:case WM_SETTEXT:case EM_SETTEXTEX:
+            case WM_PASTE:case WM_CUT:case WM_CLEAR:case WM_UNDO:case EM_UNDO:case EM_REDO:
+            case EM_REPLACESEL:case EM_SETREADONLY:case EM_SETPASSWORDCHAR:case EM_SETOPTIONS:
+            case EM_SETCHARFORMAT:case WM_STYLECHANGED:case WM_ENABLE:self->speech.cancel();break;
+            }
+        }
+        if (preview) return CallWindowProcW(self->previewProc,hwnd,msg,w,l);
 #if MORI_WITH_LLM
+        if (!self->changing && self->desk.hwnd() && (msg==EM_SETREADONLY || msg==EM_SETPASSWORDCHAR ||
+            msg==EM_SETCHARFORMAT || msg==WM_ENABLE || msg==EM_SETOPTIONS)) self->closeDesk();
         if (!self->changing && externalEdit(msg,w)) {
             self->review.clear();
             self->session.interruptContinuation();
@@ -132,7 +160,10 @@ class Pad {
         if (msg==WM_CHAR && !shortcut() && !(w==L' ' && (GetKeyState(VK_SHIFT)&0x8000)) &&
             relevant(wchar_t(w)) &&
             self->handle({Key::character,wchar_t(w)})) return 0;
+        if (msg==EM_EMPTYUNDOBUFFER || msg==WM_SETTEXT) self->speech.resetUndo();
+        const bool undo=self->voiceAllowed() && self->speech.beforeUndo(msg,w);
         auto result=CallWindowProcW(self->original,hwnd,msg,w,l);
+        if (undo && self->voiceAllowed()) self->speech.afterUndo();
         if (msg==WM_PAINT || msg==WM_PRINTCLIENT) {
             HDC dc=msg==WM_PAINT ? GetDC(hwnd) : reinterpret_cast<HDC>(w);
             self->overlay(dc);
@@ -191,7 +222,7 @@ class Pad {
         draw(dc,{pt.x,pt.y,r.right,pt.y+px(33)},menu.ghost,fonts.editor,RGB(123,149,142));
     }
     void update() {
-        if (changing || !edit) return;
+        if (changing || !edit || speech.active()) return;
         notice.clear();
         const auto r=selection();
         if (active && foreground && r.cpMax-r.cpMin<=LONG(SelectionLimit)) {
@@ -228,7 +259,58 @@ class Pad {
     void closeDesk() {
 #if MORI_WITH_LLM
         desk.close();
+        voiceReview=false;
 #endif
+    }
+    bool voiceDialog(HWND hwnd) const {
+#if MORI_WITH_LLM
+        return voiceReview && desk.owns(hwnd);
+#else
+        (void)hwnd;
+        return false;
+#endif
+    }
+    bool voiceAllowed() const {
+        return active && foreground && !changing && !composing &&
+            session.options().mode!=Mode::incognito && session.options().mode!=Mode::literal;
+    }
+    void dictate(bool hold=false,bool letters=false) {
+        if (!voiceAllowed() || speech.active()) return;
+        closeDesk();
+        SetFocus(edit);
+        if (session.panel().expanded) return;
+        if (auto error=speech.start(hold,letters); !error.empty()) {inform(error);return;}
+        notice.clear();
+        ranker.clear();KillTimer(window,Tick);
+        session.blur();
+#if MORI_WITH_LLM
+        review.clear();
+#endif
+        InvalidateRect(edit,nullptr,TRUE);
+    }
+    void dismissVoice() {
+        if (speech.back()) return;
+        speech.cancel();
+        SetFocus(edit);
+        update();
+    }
+    void voiceChoices() {
+#if MORI_WITH_LLM
+        auto tool=Key::cancel;
+        speech.menu(session.options().assist.enabled ? &tool : nullptr);
+        if (tool!=Key::cancel) editTranscript(tool);
+#else
+        speech.menu();
+#endif
+    }
+    void insertVoice() {
+        if (!speech.reviewing() || previewComposing) return;
+        if (!voiceAllowed()) {dismissVoice();return;}
+        changing=true;
+        const bool applied=speech.commit();
+        changing=false;
+        session.blur();update();
+        if (!applied) inform(L"Nothing changed. Check the preview, selection and document length.");
     }
     bool handle(Event event) {
         if (!active || !foreground || changing) return false;
@@ -287,11 +369,13 @@ class Pad {
         InvalidateRect(window,nullptr,FALSE);
     }
     void toggleMode() {
+        speech.cancel();
         closeDesk();
         active=!active;example=-1;
         session.blur();
         ranker.clear();
         SetWindowTextW(toggle,active ? L"Assistance on" : L"Passthrough");
+        EnableWindow(speech.button,active && session.options().mode!=Mode::incognito);
 #if MORI_WITH_LLM
         EnableWindow(toolsButton,active);
         InvalidateRect(toolsButton,nullptr,FALSE);
@@ -303,14 +387,68 @@ class Pad {
         InvalidateRect(window,&strip,FALSE);
     }
     bool save(bool explicitChange=false) {
-        if (testing || settings.save(session,explicitChange)) return true;
+        if (testing || settings.save(session,explicitChange,&speech.profile)) return true;
         inform(L"Couldn’t save. Check the profile or reopen Shiftless Pad to load changes from another app.");
         return false;
     }
 #if MORI_WITH_LLM
+    Desk::Dictation instructionVoice() {
+        return {
+            [this]{return voiceAllowed() && (speech.instructionTarget() || (voiceReview && speech.reviewing()));},
+            [this]{return testing || (GetForegroundWindow()==desk.hwnd() &&
+                                       instructionClient.start(nullptr,speech.profile.pack));},
+            [this]{instructionClient.stop();},
+            [this]{instructionClient.cancel();testInstruction.reset();},
+            [this]{return testing ? std::exchange(testInstruction,std::nullopt) : instructionClient.poll();},
+            [this](const voice::Result& result,Context target) {
+                if (!testing && (GetForegroundWindow()!=desk.hwnd() || !voice::permitted())) return Text{};
+                return voice::format(result.text,result.language,target,session.options(),session.vocabulary(),&speech.profile);
+            },{},{},modelTrial
+        };
+    }
+    bool reviewCurrent() const {
+        return voiceAllowed() && speech.reviewing() && speech.current(true,desk.hwnd()) &&
+               speech.matches(selection());
+    }
+    void editTranscript(Key key) {
+        if (!reviewCurrent() || desk.hwnd()) return;
+        const auto action=key==Key::translate ? Action::translate :
+                          key==Key::synonyms ? Action::rewrite : Action::review;
+        if (!assist::allowed(session.options(),action)) {
+            speech.explain(L"This action is disabled in local assistance settings.");
+            return;
+        }
+        const auto text=std::make_shared<Text>(speech.transcript());
+        CHARRANGE r{};
+        SendMessageW(speech.preview,EM_EXGETSEL,0,LPARAM(&r));
+        if (r.cpMin==r.cpMax) r={0,LONG(text->size())};
+        r.cpMax=std::min(r.cpMax,LONG(text->size()));
+        if (r.cpMin<0 || r.cpMin>=r.cpMax) return;
+        while (r.cpMin<r.cpMax && (*text)[r.cpMin]==L' ') ++r.cpMin;
+        while (r.cpMax>r.cpMin && (*text)[r.cpMax-1]==L' ') --r.cpMax;
+        if (r.cpMin==r.cpMax) return;
+        WindowText target{{},text->substr(r.cpMin,r.cpMax-r.cpMin),{},uint64_t(r.cpMin)+1};
+        auto hooks=instructionVoice();
+        hooks.preview=[this,text]{return reviewCurrent() && speech.transcript()==*text;};
+        hooks.preserve=speech.confirmed;
+        for (const auto& alias:speech.profile.aliases())
+            if ((!alias.mode || *alias.mode==session.options().mode) &&
+                (alias.app.empty() || alias.app==speech.profile.application())) hooks.preserve.push_back(alias.literal);
+        for (const auto& entry:session.vocabulary().words)
+            if (entry.key==lower(entry.value)) hooks.preserve.push_back(entry.value);
+        SetFocus(speech.preview);
+        openingRange=selection();voiceReview=true;
+        if (!desk.open(window,session,std::move(target),key,[this,text,r](const Edit& change) {
+                if (reviewCurrent() && change.write && !speech.revise(*text,r,change.text))
+                    speech.explain(L"Could not apply this change. Your voice preview is unchanged.");
+            },{},{},action,{},std::move(hooks))) {
+            voiceReview=false;
+            speech.explain(L"Writing tools unavailable. Edit the transcript directly.");
+        }
+    }
     void showDesk(Key key,std::optional<Action> action={}) {
         if (!active || !foreground) return;
-        desk.close();
+        closeDesk();
         SetFocus(edit);
         const bool options=key==Key::cancel;
         auto anchor=std::make_shared<WindowText>();
@@ -342,7 +480,7 @@ class Pad {
                 if (!active || !foreground || !Desk::expanded(edit,out)) return false;
                 *anchor=out;
                 return true;
-            },action,std::move(marker)))
+            },action,std::move(marker),instructionVoice()))
             inform(L"Writing tools unavailable. Hold Shift with the command key to use the dictionary.");
     }
     void tryTool(size_t index) {
@@ -397,10 +535,38 @@ class Pad {
         if (save()) inform(Text(regular.remember ? L"Saved  " : L"Added for this session   ")+Text(key)+L"   →   "+Text(replacement));
     }
     void command(int id) {
+        speech.cancel();
         if (!id) {SetFocus(edit);return;}
         closeDesk();
         SetFocus(edit);
+        if (id==NewWord && voiceAllowed() && speech.instructionTarget()) {
+            const auto r=selection();
+            if (r.cpMax-r.cpMin<=LONG(SelectionLimit)) {
+                auto text=read(r.cpMin,r.cpMax);
+                const auto split=text.find(L'=');
+                if (split!=Text::npos && text.substr(0,split).find(L' ')!=Text::npos) id=VoiceDictionary;
+            }
+        }
         if (id==NewWord) {addSelected();return;}
+        if (id==VoiceDictionary) {
+            if (!voiceAllowed() || !speech.instructionTarget()) return;
+            auto r=selection();
+            VoiceWords words{speech.profile,r.cpMax-r.cpMin<=LONG(SelectionLimit) ? read(r.cpMin,r.cpMax) : Text{}};
+            const bool applied=words.manage(window,speech.profile);
+            SetFocus(edit);update();
+            if (applied && save(true)) inform(regular.remember ? L"Voice settings and personal terms saved." :
+                L"Voice settings saved. Personal terms stay in this session.");
+            return;
+        }
+        if (id==SpellVoice) {dictate(false,true);return;}
+        if (id==HoldVoice) {
+            if (!voiceAllowed()) return;
+            auto& p=speech.profile;
+            p.shortcutEnabled=!p.shortcutEnabled;
+            if (save(true)) inform(p.shortcutEnabled ? L"Voice shortcut enabled. Change the key with Shift+F2." :
+                                                       L"Voice shortcut off. Click Voice to start and stop dictation.");
+            return;
+        }
 #if MORI_WITH_LLM
         if (id==ToolsSettings) {showDesk(Key::cancel);return;}
         if (id==ToolsButton) {toolsMenu();return;}
@@ -444,7 +610,9 @@ class Pad {
                 L"Remove all personal words and learned rankings from this pad and its saved profile?",
                 L"Forget personal words",MB_ICONQUESTION|MB_YESNO|MB_DEFBUTTON2)!=IDYES)) return;
             session.forgetWords();
-            persist=next.remember;
+            speech.profile.clearAliases();speech.profile.clearCorrections();
+            speech.profile.learning=false;speech.resetUndo();
+            persist=true;
         } else {
             switch (id) {
             case Zhuyin:next.zhuyin=!next.zhuyin;break;
@@ -467,6 +635,7 @@ class Pad {
         }
         if (next.mode!=Mode::incognito) regular=next;
         session.configure(next);
+        EnableWindow(speech.button,active && next.mode!=Mode::incognito);
 #if MORI_WITH_LLM
         hasModel=modelAvailable(next);
         InvalidateRect(toolsButton,nullptr,FALSE);
@@ -524,6 +693,16 @@ class Pad {
         }
         add(Adaptive,L"Learn phrase suggestions this session",normal && o.adaptive,normal);
         add(Shortcuts,L"Keyboard shortcuts…",false,normal && active);
+        if (auto voice=CreatePopupMenu()) {
+            const auto& p=speech.profile;
+            Text shortcut=p.toggleShortcut ? L"Toggle voice with Ctrl+Shift+" : L"Hold Ctrl+Shift+";
+            shortcut+=wchar_t(p.shortcut);
+            if (!p.toggleShortcut) shortcut+=L" to talk";
+            AppendMenuW(voice,MF_STRING|(p.shortcutEnabled ? MF_CHECKED : 0),HoldVoice,shortcut.c_str());
+            AppendMenuW(voice,MF_STRING,SpellVoice,L"Spell now…");
+            AppendMenuW(voice,MF_STRING,VoiceDictionary,L"Packs, shortcuts and spoken aliases…\tShift+F2");
+            AppendMenuW(popup,MF_POPUP|(normal && active ? 0 : MF_GRAYED),UINT_PTR(voice),L"Voice");
+        }
         divider();
         add(NewWord,L"Add selected name or key=value\tF2",false,normal && active);
         add(Dictionary,L"Personal dictionary and snippets…",false,normal && active);
@@ -587,6 +766,11 @@ class Pad {
         MoveWindow(toggle,w-pad-px(149),px(24),px(149),px(38),TRUE);
         MoveWindow(reset,w-pad-px(245),px(24),px(84),px(38),TRUE);
         MoveWindow(menuButton,w-pad-px(351),px(24),px(106),px(38),TRUE);
+        MoveWindow(speech.button,w-pad-px(447),px(24),px(96),px(38),TRUE);
+        MoveWindow(speech.preview,strip.left+px(20),strip.top+px(10),
+                   strip.right-strip.left-px(241),strip.bottom-strip.top-px(20),TRUE);
+        MoveWindow(speech.choices,strip.right-px(211),strip.top+px(14),px(98),px(38),TRUE);
+        MoveWindow(speech.insert,strip.right-px(105),strip.top+px(14),px(85),px(38),TRUE);
 #if MORI_WITH_LLM
         MoveWindow(toolsButton,pad+px(148),h-px(147),px(290),px(35),TRUE);
 #endif
@@ -597,7 +781,7 @@ class Pad {
     }
     void init(HWND hwnd) {
         window=hwnd;
-        if (!testing) settings.load(session,Mode::writing);
+        if (!testing) settings.load(session,Mode::writing,&speech.profile);
         regular=session.options();
         ranker.setShared(regular.shared);
         dpi=GetDpiForWindow(hwnd); fonts.create(dpi);
@@ -610,6 +794,11 @@ class Pad {
         SendMessageW(edit,EM_SETEVENTMASK,0,ENM_CHANGE|ENM_SELCHANGE);
         SetWindowLongPtrW(edit,GWLP_USERDATA,LONG_PTR(this));
         original=reinterpret_cast<WNDPROC>(SetWindowLongPtrW(edit,GWLP_WNDPROC,LONG_PTR(editProc)));
+        speech.init(hwnd,edit,testing);
+        SendMessageW(speech.preview,WM_SETFONT,WPARAM(fonts.body),TRUE);
+        SendMessageW(speech.preview,EM_SETEVENTMASK,0,ENM_CHANGE);
+        SetWindowLongPtrW(speech.preview,GWLP_USERDATA,LONG_PTR(this));
+        previewProc=reinterpret_cast<WNDPROC>(SetWindowLongPtrW(speech.preview,GWLP_WNDPROC,LONG_PTR(editProc)));
         auto button=[&](int id, const wchar_t* title) {
             return CreateWindowExW(0,L"BUTTON",title,WS_CHILD|WS_VISIBLE|BS_OWNERDRAW,
                                     0,0,1,1,hwnd,HMENU(INT_PTR(id)),nullptr,nullptr);
@@ -639,6 +828,15 @@ class Pad {
                  fonts.strong,active ? jade : muted);
         } else if (id==Reset || id==MenuButton) {
             draw(dc,r,id==Reset ? L"Clear" : L"Settings  ▾",fonts.strong,down ? jade : muted,DT_CENTER);
+        } else if (id==PadVoice::Button) {
+            const auto color=speech.recording() ? RGB(183,56,40) : jade;
+            const bool enabled=IsWindowEnabled(speech.button);
+            box(dc,r,speech.active() ? color : down ? mint : white,speech.active() ? color : line,px(10));
+            draw(dc,r,speech.caption(),fonts.strong,speech.active() ? white : enabled ? jade : muted,DT_CENTER);
+        } else if (id==PadVoice::Choices || id==PadVoice::Insert) {
+            const bool insert=id==PadVoice::Insert;
+            box(dc,r,insert ? jade : down ? mint : white,insert ? jade : line,px(8));
+            draw(dc,r,insert ? L"Insert" : L"Choices  ▾",fonts.strong,insert ? white : jade,DT_CENTER);
 #if MORI_WITH_LLM
         } else if (id==ToolsButton) {
             const auto& o=session.options();
@@ -667,7 +865,9 @@ class Pad {
         completionGeneration=0;
 #endif
         const RECT text{start,y,end,strip.bottom};
-        if (!notice.empty()) {
+        if (speech.active()) {
+            if (!speech.reviewing()) draw(dc,text,speech.status(),fonts.candidate,jade);
+        } else if (!notice.empty()) {
             draw(dc,text,notice,fonts.body,jade);
         } else if (!active) {
             draw(dc,text,L"Passthrough is on. Keys go straight to the editor.",fonts.body,muted);
@@ -782,7 +982,7 @@ class Pad {
         Text status(modes[int(o.mode)]);
         if (o.zhuyin) status.append(separator).append(L"注音");
         status.append(separator).append(!o.traditional ? L"简体" : o.hongKong ? L"繁體 HK" : L"繁體 TW");
-        draw(surface,{brandEnd+px(14),px(22),w-px(390),px(68)},status,fonts.body,muted);
+        draw(surface,{brandEnd+px(14),px(22),w-px(485),px(68)},status,w<px(850) ? fonts.small : fonts.body,muted);
         box(surface,writing,white,line,px(15));
         suggestions(surface);
         Text help=L"F2   Add word       "+commandName(Key::reparse,o)+L"   Reparse       "+
@@ -801,6 +1001,7 @@ class Pad {
                 std::to_wstring((panel.choices.size()+PageChoices-1)/PageChoices);
             help+=L"       ↑ ↓   Move       Esc   Keep       ↵   "+panel.choices[panel.cursor].text;
         }
+        if (speech.active()) help=speech.help();
         draw(surface,{pad,h-px(199),w-pad,h-px(151)},help,fonts.small,muted);
         draw(surface,{pad,h-px(149),w-pad,h-px(110)},L"Try an example",fonts.strong,ink);
         draw(surface,{pad,h-px(149),w-pad,h-px(110)},o.mode==Mode::incognito ? L"Incognito   ·   Learning off" :
@@ -814,10 +1015,17 @@ class Pad {
         case WM_CREATE: init(hwnd); return edit ? 0 : -1;
         case WM_GETMINMAXINFO:
             reinterpret_cast<MINMAXINFO*>(l)->ptMinTrackSize={px(780),px(520)};return 0;
-        case WM_SIZE: if (edit && w!=SIZE_MINIMIZED) layout();return 0;
+        case WM_SIZE:
+            if (w==SIZE_MINIMIZED) speech.cancel();
+            else if (edit) layout();
+            return 0;
+        case WM_ACTIVATE:
+            if (LOWORD(w)==WA_INACTIVE && !voiceDialog(HWND(l))) speech.cancel();
+            break;
         case WM_ACTIVATEAPP:
             foreground=w!=0;
             if (!foreground) {
+                speech.cancel();
                 closeDesk();
 #if MORI_WITH_LLM
                 review.clear();
@@ -832,22 +1040,36 @@ class Pad {
         case WM_DPICHANGED: {
             dpi=HIWORD(w); fonts.create(dpi);
             SendMessageW(edit,WM_SETFONT,WPARAM(fonts.editor),TRUE);
+            SendMessageW(speech.preview,WM_SETFONT,WPARAM(fonts.body),TRUE);
             auto r=reinterpret_cast<RECT*>(l);
             SetWindowPos(hwnd,nullptr,r->left,r->top,r->right-r->left,r->bottom-r->top,SWP_NOZORDER);
             return 0;
         }
-        case WM_SETFOCUS: if (edit) SetFocus(edit);return 0;
+        case WM_SETFOCUS: if (edit) SetFocus(speech.reviewing() ? speech.preview : edit);return 0;
         case WM_ERASEBKGND:return 1;
         case WM_PAINT:{PAINTSTRUCT ps{};auto dc=BeginPaint(hwnd,&ps);paint(dc);EndPaint(hwnd,&ps);return 0;}
         case WM_PRINTCLIENT:paint(HDC(w));return 0;
         case WM_DRAWITEM:button(*reinterpret_cast<DRAWITEMSTRUCT*>(l));return TRUE;
         case WM_COMMAND:
             if (LPARAM(edit)==l && HIWORD(w)==EN_CHANGE) {
+                speech.cancel();
                 closeDesk();
                 update();
+            } else if (LPARAM(speech.preview)==l && HIWORD(w)==EN_CHANGE) {
+                speech.edited();
+                if (speech.reviewing()) InvalidateRect(window,nullptr,FALSE);
             }
             else if (HIWORD(w)==BN_CLICKED) {
                 int id=LOWORD(w);
+                if (id==PadVoice::Button) {
+                    if (speech.recording()) {SetFocus(edit);speech.stop();}
+                    else if (speech.active()) dismissVoice();
+                    else dictate();
+                    return 0;
+                }
+                if (id==PadVoice::Insert) {insertVoice();return 0;}
+                if (id==PadVoice::Choices) {voiceChoices();return 0;}
+                speech.cancel();
                 if (id==Toggle) toggleMode();
                 if (id==MenuButton) menu();
 #if MORI_WITH_LLM
@@ -863,15 +1085,28 @@ class Pad {
             }
             return 0;
         case WM_NOTIFY:
-            if (reinterpret_cast<NMHDR*>(l)->code==EN_SELCHANGE) {
-#if MORI_WITH_LLM
+            if (reinterpret_cast<NMHDR*>(l)->hwndFrom==edit && reinterpret_cast<NMHDR*>(l)->code==EN_SELCHANGE) {
                 const auto& r=reinterpret_cast<SELCHANGE*>(l)->chrg;
+                if (speech.active() && !speech.matches(r)) speech.cancel();
+#if MORI_WITH_LLM
                 if (desk.hwnd() && (r.cpMin!=openingRange.cpMin || r.cpMax!=openingRange.cpMax)) desk.close();
 #endif
                 update();
             }
             return 0;
         case WM_TIMER:
+            if (w==PadVoice::Timer && speech.active()) {
+#if MORI_WITH_LLM
+                if (voiceReview && desk.hwnd()) {
+                    if (!reviewCurrent()) {closeDesk();speech.cancel();}
+                    return 0;
+                }
+#endif
+                if (!voiceAllowed()) speech.cancel();
+                else if (auto error=speech.poll(session,selection()); !error.empty()) inform(error);
+                else if (speech.autoInsert()) insertVoice();
+                return 0;
+            }
             if (w==Tick) {
 #if MORI_WITH_LLM
                 if (review.pending() && active && foreground) {
@@ -923,8 +1158,9 @@ class Pad {
             }
             SetFocus(edit);return 0;
         case WM_DESTROY:
+            speech.cancel();
             closeDesk();
-            if (!testing && session.options().remember) settings.save(session);
+            if (!testing && session.options().remember) settings.save(session,false,&speech.profile);
             PostQuitMessage(0);return 0;
         }
         return DefWindowProcW(hwnd,msg,w,l);
@@ -939,10 +1175,56 @@ public:
     }
     int run() {
         MSG m{};
+        bool suppressEnter=false;
         while (GetMessageW(&m,nullptr,0,0)>0) {
 #if MORI_WITH_LLM
             if (desk.dialogMessage(m)) continue;
 #endif
+            const auto& vp=speech.profile;
+            if (m.message==WM_KEYUP && m.wParam==vp.shortcut && speech.holding()) {
+                speech.stop();continue;
+            }
+            if (m.message==WM_KEYDOWN && m.hwnd==edit && m.wParam==vp.shortcut && vp.shortcutEnabled &&
+                voiceAllowed() && !session.panel().expanded && GetKeyState(VK_CONTROL)<0 && GetKeyState(VK_SHIFT)<0 &&
+                GetKeyState(VK_MENU)>=0 && GetKeyState(VK_LWIN)>=0 && GetKeyState(VK_RWIN)>=0) {
+                if (!(m.lParam&(1L<<30))) {
+                    if (vp.toggleShortcut && speech.recording()) speech.stop();
+                    else if (!speech.active()) dictate(!vp.toggleShortcut);
+                }
+                continue;
+            }
+            if (m.message==WM_KEYDOWN && m.wParam==VK_RETURN) {
+                if (!(m.lParam&(1L<<30))) suppressEnter=false;
+                if (suppressEnter) continue;
+            }
+            if (speech.active() && (m.message==WM_KEYDOWN || m.message==WM_SYSKEYDOWN) &&
+                (m.hwnd==edit || speech.contains(m.hwnd)) && !previewComposing) {
+                if (m.wParam==VK_ESCAPE) {dismissVoice();continue;}
+                if (speech.reviewing() && m.wParam==VK_RETURN) {
+                    suppressEnter=true;
+                    insertVoice();continue;
+                }
+                if (speech.reviewing() && m.message==WM_SYSKEYDOWN && m.wParam==VK_DOWN) {
+                    voiceChoices();continue;
+                }
+                if (speech.reviewing() && m.message==WM_KEYDOWN && m.wParam==VK_F4 &&
+                    GetKeyState(VK_CONTROL)>=0 && GetKeyState(VK_MENU)>=0) {
+                    speech.nextAmbiguity(GetKeyState(VK_SHIFT)<0);continue;
+                }
+                if (speech.reviewing() && m.message==WM_KEYDOWN && !shortcut()) {
+                    if (auto key=commandKey(m.wParam,session.options())) {
+#if MORI_WITH_LLM
+                        if (*key!=Key::reparse && session.options().assist.enabled) editTranscript(*key);
+                        else
+#endif
+                        voiceChoices();
+                        continue;
+                    }
+                }
+                if (speech.holding() && m.wParam==vp.shortcut) continue;
+                if (m.hwnd==edit && m.wParam!=VK_SHIFT && m.wParam!=VK_CONTROL && m.wParam!=VK_MENU)
+                    speech.cancel();
+            }
             if (m.hwnd==edit && (m.message==WM_KEYDOWN || (m.message==WM_SYSKEYDOWN && m.wParam==VK_F10))) {
                 const bool shift=GetKeyState(VK_SHIFT)<0;
                 if (shift && GetKeyState(VK_CONTROL)<0 && GetKeyState(VK_MENU)>=0 &&
@@ -967,7 +1249,7 @@ public:
                 }
                 if (!shortcut()) {
                     example=-1;
-                    if (m.wParam==VK_F2) {closeDesk();addSelected();continue;}
+                    if (m.wParam==VK_F2) {command(shift ? VoiceDictionary : NewWord);continue;}
                     if (m.wParam==VK_F10 && !shift) {menu();continue;}
 #if MORI_WITH_LLM
                     if (auto key=commandKey(m.wParam,session.options()); key && active && session.options().assist.enabled) {
@@ -982,7 +1264,365 @@ public:
         }
         return int(m.wParam);
     }
+    int testVoice() {
+        // Use the same controls, target checks, dispatch and undo stack. In
+        // test mode start() never inspects a real microphone or opens a pack.
+        const auto click=[&](int id) {SendMessageW(window,WM_COMMAND,id,LPARAM(GetDlgItem(window,id)));};
+        const auto result=[&](View words,View lang=L"en") {
+            speech.receive(session,voice::Kind::final,words,lang);
+        };
+        const auto preview=[&] {
+            wchar_t text[300]{};
+            GetWindowTextW(speech.preview,text,int(std::size(text)));
+            return Text(text);
+        };
+        SetWindowTextW(edit,L"Please send the file.");select(11,11);
+        click(PadVoice::Button);
+        if (!speech.recording() || session.panel().visible()) return 150;
+        speech.receive(session,voice::Kind::partial,L"maybe");
+        if (read(0,80)!=L"Please send the file." || selection().cpMin!=11 ||
+            SendMessageW(edit,EM_CANUNDO,0,0) || !speech.status().ends_with(L"maybe")) return 151;
+        click(PadVoice::Button);
+        if (!speech.active() || speech.recording()) return 152;
+        result(L"me");
+        speech.receive(session,voice::Kind::partial,L"late partial");
+        result(L"duplicate");
+        if (!speech.reviewing() || preview()!=L" me" || read(0,80)!=L"Please send the file.") return 153;
+        click(PadVoice::Insert);click(PadVoice::Insert);
+        if (speech.active() || !preview().empty() || read(0,80)!=L"Please send me the file." ||
+            selection().cpMin!=14) return 154;
+        if (!SendMessageW(edit,EM_UNDO,0,0) || read(0,80)!=L"Please send the file.") return 155;
+
+        select(16,20);
+        dictate(true);speech.stop();result(L"updated reply.");
+        if (preview()!=L"updated reply" || read(0,80)!=L"Please send the file.") return 156;
+        SetWindowTextW(speech.preview,L"updated report");
+        insertVoice();
+        if (read(0,80)!=L"Please send the updated report." || selection().cpMin!=30) return 157;
+        SendMessageW(edit,WM_CHAR,L'x',1);
+        if (!SendMessageW(edit,EM_UNDO,0,0) || read(0,80)!=L"Please send the updated report." ||
+            !SendMessageW(edit,EM_UNDO,0,0) || read(0,80)!=L"Please send the file.") return 158;
+
+        // Selection, focus, host permissions and contents can all change
+        // back before a late final arrives. None can revive the old target.
+        select(2,2);dictate();select(1,1);select(2,2);result(L"discard");
+        if (speech.active()) return 159;
+        dictate();SendMessageW(edit,EM_SETREADONLY,TRUE,0);
+        dictate();if (speech.active()) return 160;
+        SendMessageW(edit,EM_SETREADONLY,FALSE,0);
+        dictate();SendMessageW(window,WM_ACTIVATEAPP,FALSE,0);SendMessageW(window,WM_ACTIVATEAPP,TRUE,0);
+        result(L"discard");if (speech.active()) return 161;
+        dictate();result(L"discard");
+        SendMessageW(edit,WM_CHAR,L'x',1);
+        if (speech.active() || read(0,80)!=L"Plxease send the file.") return 162;
+        SendMessageW(edit,EM_UNDO,0,0);result(L"discard");
+        if (speech.active() || read(0,80)!=L"Please send the file.") return 163;
+        dictate();dismissVoice();result(L"discard");if (speech.active()) return 164;
+        dictate();speech.stop();dismissVoice();result(L"discard");if (speech.active()) return 165;
+        dictate();result(L"discard");dismissVoice();insertVoice();
+        if (speech.active() || !preview().empty() || read(0,80)!=L"Please send the file.") return 166;
+        dictate();command(Private);dictate();if (speech.active()) return 167;
+        command(Writing);dictate();toggleMode();dictate();if (speech.active()) return 168;
+        toggleMode();dictate();
+        if (speech.receive(session,voice::Kind::error,L"Disconnected")!=L"Disconnected" || speech.active()) return 169;
+        SetWindowTextW(edit,Text(SelectionLimit+1,L'x').c_str());select(0,-1);dictate();
+        if (speech.active()) return 170;
+        SetWindowTextW(edit,L"shi");select(3,3);handle({Key::reparse});dictate();
+        if (speech.active() || !session.panel().expanded) return 171;
+        handle({Key::cancel});
+
+        SetWindowTextW(edit,L"May.");select(0,3);command(SpellVoice);result(L"M A E");
+        if (preview()!=L"Mae") return 172;
+        insertVoice();if (read(0,80)!=L"Mae.") return 173;
+        select(0,3);dictate();result(L"Tyler");
+        const auto mask=SendMessageW(edit,EM_SETEVENTMASK,0,0);
+        select(1,1);insertVoice();
+        SendMessageW(edit,EM_SETEVENTMASK,0,mask);
+        if (read(0,80)!=L"Mae." || speech.active()) return 174;
+        select(-1,-1);dictate();result(L"Another sentence");
+        SendMessageW(edit,EM_EXLIMITTEXT,0,5);insertVoice();SendMessageW(edit,EM_EXLIMITTEXT,0,1024*1024);
+        if (read(0,80)!=L"Mae.") return 175;
+
+        SetWindowTextW(edit,L"");command(Taiwan);dictate();result(L"我把开发进度放在「開発会議」的 meeting notes 裡了。",L"zh");
+        insertVoice();
+        if (read(0,100)!=L"我把開發進度放在「開発会議」的 meeting notes 裡了。") return 176;
+        command(Simplified);
+        SetWindowTextW(edit,L"");dictate();result(L"この function は asynchronous です。",L"ja");insertVoice();
+        if (read(0,100)!=L"この function は asynchronous です。") return 177;
+        SetWindowTextW(edit,L"");dictate();result(L"the report is ready");insertVoice();
+        for (auto ch:View(L" Please send")) SendMessageW(edit,WM_CHAR,ch,1);
+        for (int i=0;i<200 && session.panel().ghost.empty();++i) {
+            Sleep(2);SendMessageW(window,WM_TIMER,Tick,0);
+        }
+        if (session.panel().ghost!=L" me the file" || !handle({Key::tab}) ||
+            read(0,100)!=L"The report is ready. Please send me the file") return 178;
+        // Navigate a draft again after a longer manual correction. Neither
+        // the original selection nor the document may move during review.
+        SetWindowTextW(edit,L"Old");select(0,3);dictate();result(L"Your right.");
+        auto marked=[&] {
+            CHARRANGE r{};
+            SendMessageW(speech.preview,EM_EXGETSEL,0,LPARAM(&r));
+            return preview().substr(r.cpMin,r.cpMax-r.cpMin);
+        };
+        speech.nextAmbiguity(false);
+        if (marked()!=L"Your") return 215;
+        SendMessageW(speech.preview,EM_REPLACESEL,TRUE,LPARAM(L"You're"));
+        speech.nextAmbiguity(false);
+        if (marked()!=L"right" || read(0,80)!=L"Old") return 216;
+        speech.nextAmbiguity(true);
+        if (marked()!=L"You're") return 217;
+        speech.nextAmbiguity(true);
+        if (marked()!=L"right") return 218;
+        insertVoice();
+        if (read(0,80)!=L"You're right." || !SendMessageW(edit,EM_UNDO,0,0) || read(0,80)!=L"Old") return 219;
+        // Only an explicitly stopped, plain, unambiguous insertion is
+        // eligible for automatic acceptance. The same native undo applies.
+        speech.profile.insertOnRelease=true;
+        SetWindowTextW(edit,L"");dictate(true);speech.stop();result(L"Save this draft.");
+        if (!speech.autoInsert()) return 220;
+        SendMessageW(window,WM_TIMER,PadVoice::Timer,0);
+        if (read(0,80)!=L"Save this draft." || speech.active() || !SendMessageW(edit,EM_UNDO,0,0)) return 221;
+        dictate(true);speech.stop();result(L"Your right.");if (speech.autoInsert()) return 222;
+        dismissVoice();dictate(true);speech.stop();result(L"getUserById");if (speech.autoInsert()) return 223;
+        dismissVoice();command(SpellVoice);speech.stop();result(L"M A E");if (speech.autoInsert()) return 224;
+        dismissVoice();
+        SetWindowTextW(edit,L"Old");select(0,3);dictate();speech.stop();result(L"New");
+        if (speech.autoInsert()) return 225;
+        dismissVoice();
+        SetWindowTextW(edit,L"");dictate();speech.stop();
+        speech.receive(session,voice::Kind::final,L"Call Jane about Linux.",L"en",
+                       {{5,4,L"Janet",0.4f},{16,5,L"Lynx",0.35f}});
+        if (speech.autoInsert() || marked()!=L"Jane") return 226;
+        SendMessageW(speech.preview,EM_REPLACESEL,TRUE,LPARAM(L"Janet"));
+        speech.nextAmbiguity(false);
+        if (marked()!=L"Linux") return 227;
+        speech.nextAmbiguity(true);
+        if (marked()!=L"Linux") return 228;
+        SendMessageW(speech.preview,EM_SETSEL,5,10);
+        if (!speech.respell() || !speech.recording()) return 229;
+        speech.stop();dismissVoice();result(L"discard");
+        if (preview()!=L"Call Janet about Linux." || marked()!=L"Janet") return 230;
+        if (!speech.respell()) return 231;
+        speech.stop();result(L"M A E");
+        if (!speech.reviewing() || marked()!=L"Mae" || preview()!=L"Call Mae about Linux." ||
+            speech.autoInsert() || !read(0,80).empty()) return 232;
+        insertVoice();
+        if (read(0,80)!=L"Call Mae about Linux.") return 233;
+        speech.profile.insertOnRelease=false;
+        // Committed text is regular editor text for all four writing keys.
+        const struct {View text,choice;Key key;} tools[]={
+            {L"compytre",L"computer",Key::reparse},{L"fast",L"quick",Key::synonyms},
+            {L"friend",L"友達",Key::translate},{L"She go to work.",L"She goes to work.",Key::review}
+        };
+        for (size_t i=0;i<std::size(tools);++i) {
+            auto [value,choice,key]=tools[i];
+            SetWindowTextW(edit,L"");dictate();result(value);insertVoice();
+            select(0,LONG(value.size()));
+            if (!handle({key}) || !session.panel().expanded ||
+                std::none_of(session.panel().choices.begin(),session.panel().choices.end(),
+                             [&](const auto& c){return lower(c.text)==lower(choice);})) return 234+int(i);
+            handle({Key::cancel});
+        }
+        VoiceWords words{speech.profile,L"shift less=Shiftless"};
+        auto dialog=CreateDialogParamW(GetModuleHandleW(nullptr),MAKEINTRESOURCEW(IDD_VOICE_WORDS),
+                                       window,VoiceWords::proc,LPARAM(&words));
+        if (!dialog || IsDlgButtonChecked(dialog,IDC_VOICE_LEARN)) return 197;
+        SendMessageW(dialog,WM_COMMAND,IDC_ALIAS_SAVE,0);
+        if (words.draft.aliases().size()!=1 || !speech.profile.aliases().empty()) return 198;
+        speech.profile=words.draft;
+        SendMessageW(dialog,WM_COMMAND,IDC_ALIAS_CLEAR,0);
+        if (!words.draft.aliases().empty()) return 199;
+        DestroyWindow(dialog);
+        SetWindowTextW(edit,L"");dictate();result(L"try shift less");insertVoice();
+        if (read(0,80)!=L"Try Shiftless." || !session.vocabulary().words.empty()) return 200;
+        auto correct=[&](bool commit) {
+            select(0,-1);dictate();result(L"Call May.");
+            SetWindowTextW(speech.preview,L"Call Mae.");
+            if (commit) insertVoice(); else dismissVoice();
+        };
+        correct(true);
+        if (!speech.profile.preferences().empty()) return 201;
+        speech.profile.learning=true;
+        correct(false);if (!speech.profile.preferences().empty()) return 202;
+        SetWindowTextW(edit,L"Call May.");
+        correct(true);
+        if (speech.profile.preferences().size()!=1 || read(0,80)!=L"Call Mae.") return 203;
+        SendMessageW(edit,WM_CHAR,L'x',1);
+        if (!SendMessageW(edit,EM_UNDO,0,0) || speech.profile.preferences().size()!=1) return 204;
+        if (!SendMessageW(edit,EM_UNDO,0,0) || !speech.profile.preferences().empty()) return 205;
+        correct(true);
+        select(0,-1);dictate();result(L"Ask May.");SetWindowTextW(speech.preview,L"Ask Mae.");insertVoice();
+        if (speech.profile.preferences().size()!=1 || speech.profile.preferences().front().count!=2 ||
+            speech.profile.suggest(L"May",Mode::writing).empty() || !SendMessageW(edit,EM_UNDO,0,0) ||
+            speech.profile.preferences().size()!=1 || speech.profile.preferences().front().count!=1 ||
+            !SendMessageW(edit,EM_UNDO,0,0) || !speech.profile.preferences().empty()) return 238;
+        correct(true);
+        command(Forget);
+        if (!speech.profile.preferences().empty() || !speech.profile.aliases().empty() ||
+            speech.profile.learning) return 206;
+        SetWindowTextW(edit,L"");session.blur();update();
+        return 0;
+    }
+#if MORI_WITH_LLM
+    int testSpokenReply() {
+        if (!assist::available()) return 77;
+        modelTrial=true;
+        auto options=session.options();
+        options.assist.enabled=true;
+        session.configure(options);
+        const Text left=L"Sam: See you there.\r",incoming=L"Maya: Can you meet on Friday?\r",signature=L"\r— Jo";
+        const auto original=left+incoming+signature;
+        SetWindowTextW(edit,original.c_str());
+        select(LONG(left.size()),LONG(left.size()+incoming.size()));
+        showDesk(Key::review,Action::reply);
+        if (!desk.hwnd()) return 250;
+        const auto dialog=desk.hwnd();
+        const auto intent=L"Ask Maya if Saturday works instead. Do not confirm a meeting.";
+        SendDlgItemMessageW(dialog,IDC_DICTATE,BM_CLICK,0,0);
+        SendDlgItemMessageW(dialog,IDC_DICTATE,BM_CLICK,0,0);
+        testInstruction=voice::Result{voice::Kind::final,intent,L"en"};
+        SendMessageW(dialog,WM_TIMER,2,0);
+        wchar_t buffer[1024]{};
+        GetDlgItemTextW(dialog,IDC_INSTRUCTION,buffer,int(std::size(buffer)));
+        if (View(buffer)!=intent || read(0,240)!=original || IsWindowEnabled(GetDlgItem(dialog,IDC_APPLY)))
+            return 251;
+        SendMessageW(dialog,WM_COMMAND,IDOK,0);
+        for (int i=0;i<12000 && !IsWindowEnabled(GetDlgItem(dialog,IDC_APPLY));++i) {
+            Sleep(5);SendMessageW(dialog,WM_TIMER,1,0);
+        }
+        GetDlgItemTextW(dialog,IDC_PROPOSED,buffer,int(std::size(buffer)));
+        const auto answer=lower(buffer);
+        if (read(0,240)!=original || answer.find(L"saturday")==Text::npos || !answer.ends_with(L'?') ||
+            answer.find(L"confirm")!=Text::npos || answer.find(L"see you")!=Text::npos ||
+            answer.find(L"friday")!=Text::npos) return 252;
+        SendMessageW(dialog,WM_COMMAND,IDC_APPLY,0);
+        if (read(0,1400)!=left+incoming+buffer+signature ||
+            !SendMessageW(edit,EM_UNDO,0,0) || read(0,240)!=original) return 253;
+        return 0;
+    }
+    int testInstructions() {
+        const auto button=[&] {SendDlgItemMessageW(desk.hwnd(),IDC_DICTATE,BM_CLICK,0,0);};
+        const auto receive=[&](voice::Kind kind,View words) {
+            testInstruction=voice::Result{kind,Text(words),L"en"};
+            SendMessageW(desk.hwnd(),WM_TIMER,2,0);
+            testInstruction.reset();
+        };
+        const auto get=[&](int id) {
+            wchar_t value[600]{};
+            GetDlgItemTextW(desk.hwnd(),id,value,int(std::size(value)));
+            return Text(value);
+        };
+        const auto visible=[&] {return GetWindowLongPtrW(GetDlgItem(desk.hwnd(),IDC_DICTATE),GWL_STYLE)&WS_VISIBLE;};
+        const auto cancel=[&]{SendMessageW(desk.hwnd(),WM_COMMAND,IDCANCEL,0);};
+        constexpr View message=L"Can we meet Friday?\rJo";
+        SetWindowTextW(edit,message.data());select(0,19);
+        showDesk(Key::review,Action::review);
+        if (!desk.hwnd() || visible()) return 180;
+        cancel();
+        showDesk(Key::review,Action::reply);
+        if (!desk.hwnd() || !visible()) return 181;
+        button();receive(voice::Kind::partial,L"Ask Maya");
+        if (get(IDC_DICTATE)!=L"Stop" || !get(IDC_INSTRUCTION).empty() || read(0,80)!=message) return 182;
+        button();receive(voice::Kind::final,L"Ask Maya if Saturday works instead. Do not confirm a meeting.");
+        if (get(IDC_INSTRUCTION)!=L"Ask Maya if Saturday works instead. Do not confirm a meeting." ||
+            IsWindowEnabled(GetDlgItem(desk.hwnd(),IDC_APPLY)) || read(0,80)!=message) return 183;
+        button();cancel();receive(voice::Kind::final,L"discard");
+        if (!desk.hwnd() || !get(IDC_INSTRUCTION).starts_with(L"Ask Maya")) return 184;
+        cancel();
+        showDesk(Key::review,Action::rewrite);
+        if (!visible()) return 185;
+        SetDlgItemTextW(desk.hwnd(),IDC_INSTRUCTION,L"Change the name.");
+        SendDlgItemMessageW(desk.hwnd(),IDC_INSTRUCTION,EM_SETSEL,11,15);
+        button();receive(voice::Kind::final,L"date");
+        if (get(IDC_INSTRUCTION)!=L"Change the date." || read(0,80)!=message) return 186;
+        button();SetDlgItemTextW(desk.hwnd(),IDC_INSTRUCTION,L"Typed.");
+        receive(voice::Kind::final,L"discard");
+        if (get(IDC_INSTRUCTION)!=L"Typed.") return 187;
+        button();receive(voice::Kind::final,Text(513,L'x'));
+        if (get(IDC_INSTRUCTION)!=L"Typed.") return 188;
+        button();select(2,2);
+        if (desk.hwnd() || read(0,80)!=message) return 189;
+        select(0,19);
+        command(Private);showDesk(Key::review,Action::reply);
+        if (visible()) return 190;
+        cancel();command(Writing);
+        return 0;
+    }
+    int testVoiceReview() {
+        // Check the guard before accepting any generated or partial edit.
+        {
+            assist::Request request;
+            request.action=Action::rewrite;request.scope=assist::Scope::selection;
+            auto job=assist::prepare(session,{{},L"Maya, do not rename getUserById in 開発会議。",{}},request);
+            draft::protect(job,{L"Maya",L"開発会議"});
+            if (!job || draft::preserves(job,L"Maya, rename getUserById in 開発会議。") ||
+                draft::preserves(job,L"Maya, do not rename getUserById in this meeting.")) return 254;
+            for (auto alternative:{L"Do not rename getUserById in 開発会議。",
+                                   L"Maya, do not rename myFunction in 開発会議。"}) {
+                assist::Alternative choice{alternative,{},{ {0,job.original.size(),alternative,{},false} }};
+                if (assist::combine(job,choice,{true})!=job.original) return 255;
+            }
+        }
+        auto wait=[&] {
+            for (int i=0;i<500 && desk.hwnd();++i) {
+                SendMessageW(desk.hwnd(),WM_TIMER,1,0);
+                wchar_t caption[24]{};
+                GetDlgItemTextW(desk.hwnd(),IDOK,caption,int(std::size(caption)));
+                if (View(caption)==L"&Preview") return true;
+                Sleep(2);
+            }
+            return false;
+        };
+        auto applied=[&] {return IsWindowEnabled(GetDlgItem(desk.hwnd(),IDC_APPLY));};
+        auto click=[&](int id){SendMessageW(desk.hwnd(),WM_COMMAND,id,0);};
+        auto propose=[&](View text,Key key) {
+            SetWindowTextW(edit,L"Existing message");select(0,-1);dictate();
+            speech.receive(session,voice::Kind::final,text,L"en");
+            editTranscript(key);
+            return wait() && speech.reviewing() && applied() && read(0,100)==L"Existing message";
+        };
+        if (!propose(L"Tuesday, actually Wednesday.",Key::review)) return 239;
+        click(IDC_APPLY);
+        if (speech.transcript()!=L"Wednesday." || read(0,100)!=L"Existing message") return 240;
+        insertVoice();
+        if (read(0,100)!=L"Wednesday." || !SendMessageW(edit,EM_UNDO,0,0)) return 241;
+        if (!propose(L"Please send the file.",Key::synonyms)) return 242;
+        click(IDCANCEL);
+        if (!speech.reviewing() || speech.transcript()!=L"Please send the file.") return 243;
+        dismissVoice();
+        if (!propose(L"friend",Key::translate)) return 244;
+        click(IDC_APPLY);
+        if (speech.transcript()!=L"友達" || read(0,100)!=L"Existing message") return 245;
+        dismissVoice();
+        // Compare the same two messages in manual F9 and post-accept
+        // proofreading. Neither the prior line nor the signature can change.
+        const auto saved=session.options();
+        for (bool manual:{true,false}) for (bool pickup:{true,false}) {
+            auto next=saved;
+            next.assist.manual=manual;
+            session.configure(next);
+            const Text left=pickup ? L"Ravi: Where should we meet?\r" : L"Lee: What should I bring?\r";
+            const Text message=pickup ? L"Ravi, please meat me at 5:30." : L"Please bring the meat pies.";
+            const Text right=pickup ? L"\rMaya" : L"\rGrace";
+            SetWindowTextW(edit,(left+L"Draft"+right).c_str());select(LONG(left.size()),LONG(left.size()+5));
+            dictate();speech.receive(session,voice::Kind::final,message,L"en");insertVoice();
+            if (read(0,120)!=left+message+right) return 246;
+            for (int i=0;i<500 && review.pending();++i) {
+                Sleep(2);SendMessageW(window,WM_TIMER,Tick,0);
+            }
+            if (review.visible()!=(!manual && pickup)) return 247;
+            if (manual) select(LONG(left.size()),LONG(left.size()+message.size()));
+            showDesk(Key::review);
+            if (!wait() || applied()!=pickup) return 248;
+            click(pickup ? IDC_APPLY : IDCANCEL);
+            if (read(0,120)!=left+(pickup ? Text(L"Ravi, please meet me at 5:30.") : message)+right) return 249;
+        }
+        session.configure(saved);
+        return 0;
+    }
+#endif
     int test() {
+        if (auto failed=testVoice()) return failed;
         if (!testManagement(window,lex)) return 130;
 #if MORI_WITH_LLM
         if (!testModels(window)) return 137;
@@ -1116,6 +1756,8 @@ public:
         if (session.styles().size()!=1 || session.styles()[0].value!=L"もり") return 33;
         SendMessageW(desk.hwnd(),WM_COMMAND,IDOK,0);
         if (desk.hwnd()) return 34;
+        if (auto failed=testInstructions()) return failed;
+        if (auto failed=testVoiceReview()) return failed;
         auto awaitPreview=[&] {
             for (int i=0;i<500 && desk.hwnd();++i) {
                 SendMessageW(desk.hwnd(),WM_TIMER,1,0);
@@ -1256,6 +1898,25 @@ public:
         if (!awaitPreview()) return 106;
         SendMessageW(desk.hwnd(),WM_COMMAND,IDC_APPLY,0);
         if (read(0,120)!=L"Please meet me. Next" || selection().cpMin!=15 || !bold(16,20)) return 107;
+        // Voice acceptance follows the same proofreading path as typing.
+        // A rich-text suffix retains its format through replacement and undo.
+        SetWindowTextW(edit,L"Keep. Next");select(6,10);
+        format.dwMask=CFM_BOLD;format.dwEffects=CFE_BOLD;
+        SendMessageW(edit,EM_SETCHARFORMAT,SCF_SELECTION,LPARAM(&format));
+        select(0,5);dictate();speech.receive(session,voice::Kind::final,L"Please meat me.",L"en");
+        insertVoice();
+        for (int i=0;i<200 && !review.visible();++i) {
+            Sleep(2);SendMessageW(window,WM_TIMER,Tick,0);
+        }
+        if (read(0,120)!=L"Please meat me. Next") return 194;
+        if (selection().cpMin!=15) return 195;
+        if (!review.visible()) return 191;
+        if (!bold(16,20)) return 196;
+        if (!SendMessageW(edit,EM_UNDO,0,0) || read(0,120)!=L"Keep. Next" || !bold(6,10)) return 192;
+        format.dwMask=CFM_PROTECTED;format.dwEffects=CFE_PROTECTED;
+        SendMessageW(edit,EM_SETCHARFORMAT,SCF_SELECTION,LPARAM(&format));
+        dictate();
+        if (speech.active()) return 193;
 #else
         if (GetDlgItem(window,ToolsButton)) return 31;
 #endif
@@ -1270,13 +1931,22 @@ int WINAPI wWinMain(HINSTANCE instance,HINSTANCE,PWSTR args,int show) {
     wc.hInstance=instance;wc.lpfnWndProc=Pad::proc;wc.lpszClassName=L"Shiftless.TypingPad";
     wc.hCursor=LoadCursorW(nullptr,IDC_ARROW);wc.hIcon=LoadIconW(nullptr,IDI_APPLICATION);
     if (!RegisterClassW(&wc)) return 3;
-    Pad pad(View(args)==L"--self-test");
+    const bool modelTrial=View(args)==L"--voice-model-test";
+    Pad pad(View(args)==L"--self-test" || modelTrial);
     int dpi=GetDpiForSystem();
     HWND hwnd=CreateWindowExW(0,wc.lpszClassName,padTitle,
         WS_OVERLAPPEDWINDOW|WS_CLIPCHILDREN,CW_USEDEFAULT,CW_USEDEFAULT,
         MulDiv(960,dpi,96),MulDiv(640,dpi,96),nullptr,nullptr,instance,&pad);
     if (!hwnd) return 4;
     if (View(args)==L"--self-test") {int result=pad.test(); DestroyWindow(hwnd);return result;}
+    if (modelTrial) {
+#if MORI_WITH_LLM
+        const int result=pad.testSpokenReply();
+#else
+        const int result=77;
+#endif
+        DestroyWindow(hwnd);return result;
+    }
     ShowWindow(hwnd,show);UpdateWindow(hwnd);
     return pad.run();
 }

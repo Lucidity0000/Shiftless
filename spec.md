@@ -16,6 +16,7 @@ Shiftless lets a writer use English, Japanese and Mandarin Chinese in one text f
 | [Shiftless Pad](#8-shiftless-pad) | Try the keyboard in a portable editor |
 | [Shiftless Playground](#9-shiftless-playground) | Inspect, replay, compare, measure and export tests |
 | [Release checks](#10-release-checks) | Verify behavior, responsiveness and resource use |
+| [Shiftless Voice](#11-shiftless-voice) | Use an optional local pack in Pad to alternate between dictation and typing in the same draft. |
 
 ## 1. Typing and conversion
 
@@ -319,7 +320,7 @@ Change automatic edits, Pinyin or Zhuyin input, Chinese script, spacing and sema
 
 #### Scenarios · Ctrl+2
 
-- Browse **2,724 cases** including the 15 People scenarios and 151 shared typing examples. Cover multilingual input and lookup, regional spellings, writing, formatting, candidate navigation, personalization, field policies, UTF-16 limits, multiline editing and changes to earlier text. Filter by group, search titles, visible starting text, inputs and expected text with Ctrl+F, or show failed cases only. F5 runs the full library. Also support running one case or the filtered set.
+- Browse **2,765 cases** including the 15 People scenarios, 151 shared typing examples, six [Dictation edits](docs/playground.md#editing-after-dictation), 20 Voice formatting cases and 15 Voice sessions with fixed results. Cover multilingual input and lookup, regional spellings, writing, formatting, candidate navigation, personalization, field policies, UTF-16 limits, multiline editing and changes to earlier text. Filter by group, search titles, visible starting text, inputs and expected text with Ctrl+F, or show failed cases only. F5 runs the full library. Also support running one case or the filtered set.
 - **New case** and **Duplicate** let the tester set the initial text before and after the caret, selection, input sequence, mode, options and expected full document. Each run starts fresh.
 - Compare the full result including case, spaces, punctuation and line breaks. Stop on a failed checkpoint or unavailable action and identify the step. Otherwise report the first difference. Play, pause or step through recorded actions, text, caret positions, active suggestions and timings. **Full trace** collects these in one scrollable view for ordinary cases.
 - Display the caret as `┃`, mark selections with brackets and distinguish spaces `␣`, line breaks `↵`, tabs `⇥` and empty text `∅`.
@@ -378,3 +379,89 @@ These are acceptance criteria for the LLM edition. The current preview has limit
 | Memory | Target less than 4 MiB of additional private memory per idle eligible application with LLM assistance off. Report total additional memory with assistance on. Repeated requests, cancellations and document switches must settle to a stable idle footprint. |
 
 The timing and memory figures are targets. Record the test computer, settings, workload and measured results when assessing them.
+
+## 11. Shiftless Voice
+
+**0.4.0 · Classic and LLM.** A writer can speak part of a sentence, use the keyboard to finish it and dictate a correction in place. Voice starts off and uses an optional local speech pack. It works independently of LLM assistance. English, including non-native accents, is the first implementation priority. English, Mandarin and Japanese are all release requirements.
+
+**Current development build.** [Pad](README.md#shiftless-voice) and the [Playground](docs/playground.md#optional-live-voice) support hold and toggle recording, partial results, editable confirmation, spelling corrections, cancellation and a single undoable edit. The Windows processor supports a saved shortcut and a guarded TSF write. On CPU, the Cohere packs can flag uncertain tokens. F4 and Shift+F4 in Pad also navigate known homophones. The LLM edition supports optional preview review, rewriting, translation and dictating instructions. The [roadmap](docs/llm-keyboard-roadmap.md#10-shiftless-voice) distinguishes tested results, remaining quality goals and device checks.
+
+### Languages and scripts
+
+Detect speech automatically. Allow switches both between and within sentences without requiring a language key. Preserve each spoken language, personal names and technical terms. Translate only on an explicit translation request. For example, these are valid outputs.
+
+- 明天的 design review 改到三點，田中さんにも伝えて。
+- Please 幫我確認一下 meeting schedule.
+- この function は asynchronous です。
+- 我把開發進度放在「開発会議」的 meeting notes 裡了。
+
+Apply the writer's Simplified, Taiwan Traditional or Hong Kong Traditional preference to Mandarin spans. Preserve Japanese kanji independently, even when adjacent to Chinese text. Leave uncertain spans editable. A single language hint cannot identify every word in a mixed sentence. Extend spelling, vocabulary, alternatives, review, context ranking and correction preferences to each applicable language. Evaluate English WER, Mandarin and Japanese CER separately, and mixed error rate, language retention, unwanted translation, script and correction effort on [real audio](docs/voice-bench.md).
+
+### One draft, two ways to enter text
+
+1. In Shiftless Pad, dictate “The report is ready.” Confirm the transcript, press Space and type `Please send`. The [context ranker](#5-context-and-completion) can now offer ` me the file`. Press Tab and type a period.
+2. Select only `file` and dictate `updated report`. Preview `The report is ready. Please send me the updated report.` The final period stays in the document. Confirm once. Ctrl+Z restores `file` without removing the first sentence.
+3. To refine the wording, type over any word or select it and use the usual [F6–F9 commands](#4-writing-tools). F6 reconsiders spelling, F7 suggests replacements, F8 looks up a translation and F9 checks the selected phrase. These actions leave the rest of the message intact.
+
+### Recording and editing
+
+| Action | Expected result |
+| --- | --- |
+| Start | Use the Pad microphone button or hold the shortcut to talk. In toggle mode, press once to start and again to stop. Show a recording indicator. Dismiss an unaccepted continuation without inserting it. Let the writer finish an open choice list or active composition first. |
+| Speak | Show provisional text in the suggestion area or caret popup. Keep the document, selection, undo history and learned choices unchanged. |
+| Release or toggle off | Stop the microphone. Show an editable preview with added spaces marked. With the choice list closed, Enter accepts a ready preview once and never submits it. Esc closes an open list first. Otherwise Esc cancels recording, processing or review. |
+| Insert on release | Offer this as an opt-in for plain dictation at an empty selection. Wait for a valid final result. Pause for review on uncertain words, spelling, identifier formatting, selection replacements and proposed rewrites. Silence or failure leaves the draft alone. |
+| Dictate in a gap | At `Please send┃ the file.`, saying “me” inserts only `␣me`. Keep the existing space, suffix and formatting. Show uncertain overlaps for review. |
+| Resume typing | A new edit in the document cancels unfinished dictation and proceeds normally. After insertion, refresh suggestions from the resulting text. Tab accepts only a fresh visible ending. Ctrl+Z undoes the insertion as one edit. Backspace keeps its usual character and automatic correction behavior. |
+
+### Words and spelling
+
+Both editions use the existing [candidate controls](#2-keyboard-and-editing) in the voice preview. A choice changes just the highlighted part of the preview. The document changes once when the writer accepts the result.
+
+| Feature | Interaction |
+| --- | --- |
+| **Uncertain words** | Mark uncertain spans in the final transcript. Use **Next uncertain word** and **Previous uncertain word** to move between them. Open the alternatives, then pick with 1–9 or the arrows and Enter. Keep the original available and allow manual edits. With the list closed, digits remain ordinary input. |
+| **Spoken aliases** | In Pad or the Playground, use **Shift+F2** to map a spoken phrase such as `shift less` to the exact spelling `Shiftless`. Choose one application or all eligible applications. Allow editing and removal alongside personal words. Keep typed shortcuts independent. |
+| **Programming identifiers** | In Code mode, select **Identifier** for a phrase such as “get user by ID”. Offer `getUserById`, `get_user_by_id`, `GetUserById` and the original words. Show the form used by nearby identifiers first when clear. Change the phrase only on selection. |
+| **Spell a name** | Choose **Spell** before recording or on a selected preview word. Say “M A E” to replace `May` with `Mae`. Preview the letters together and offer `Mae`, `MAE` and `mae`. Cancelling a spelling correction restores the previous preview. |
+
+### Application and context
+
+Use the [application mode](docs/windows.md#which-applications-receive-input-assistance) for each eligible editor. A writer can choose professional formatting for Word, casual punctuation for a chat app and literal input for a code editor. Within that mode, use the permitted text on both sides of the caret to fit each phrase into the current sentence.
+
+| Active field | Spoken input | Expected preview |
+| --- | --- | --- |
+| Writing, empty Word paragraph | “looks good” | `Looks good.` with standard sentence formatting |
+| Writing, `The draft ┃ to me.` in the same document | “looks good” | `The draft looks good to me.` with the original suffix intact |
+| Chat, empty reply | “looks good” | `Looks good` with casual punctuation |
+| Code, next to `find_user_by_id` | “get user by ID” | Keep literal words. Opening **Identifier** ranks `get_user_by_id` first. |
+
+Context also helps distinguish words that sound alike. In the same chat app, favor `meet` in `Please ┃ me at five.` and `meat` in `Bring the ┃ pies.` The writer can still choose either spelling.
+
+Honor field restrictions and disabled options first. Within those limits, the writer's explicit spelling or selection wins. An application-specific alias takes precedence over a global one. Local sentence cues take precedence over learned frequency and default formatting. In Code, offer changes only on request. Context cannot switch modes or enable a disabled feature.
+
+Allow the writer to turn off contextual suggestions while retaining application defaults and edit safety checks. Use only the [bounded context](#5-context-and-completion) in the active field. Never inspect other windows, contacts or clipboard contents.
+
+### Learn from corrections
+
+**Learn from voice corrections** starts off. With permission, repeated confirmed corrections such as `May` → `Mae` can promote `Mae` in similar situations in the same application. Keep `May` available for dates. A learned preference can change the order of suggestions only. It cannot replace an explicit alias or override a spelling choice.
+
+Count only corrections the writer made in a preview and committed. Ignore partial transcripts, discarded previews, automated rewrites and unrelated typing. Undoing a commit reverses its contribution. In Pad, let the writer pause learning, inspect the original and preferred terms by application, remove one preference or clear all voice corrections.
+
+Keep preferences in the session unless **Save words and rankings on this PC** is also enabled. Follow [personalization and deletion settings](#6-personalization). Retain only short term pairs, application scope and counts. Never save the sentence or audio. Playground learning stays in its own environment.
+
+### Reuse the writer's settings
+
+- **Pad settings.** Choose the speech pack, hold or toggle behavior, and whether to insert on release. Default to preview. Configure the shortcut alongside the [keyboard commands](#2-keyboard-and-editing) and reject conflicts. Follow the same profile and activation rules as the keyboard. Keep Playground choices within the current environment.
+- **Both editions.** Offer language-aware capitalization, punctuation, number and date formatting, and optional filler removal. Show the original transcription when cleanup changes it. Use the current spacing preferences at text boundaries. Respect intentional repetitions, names, negation and technical identifiers.
+- **Personal terms.** Use English names added to the [F2 dictionary](#6-personalization) as spelling hints when personalization is allowed. Keep `Shiftless` capitalized. A shortcut such as `pr=pull request` still expands when typed. Saying “open a PR” leaves `PR` intact. Never execute a spoken snippet, template or command.
+- **LLM edition.** Apply the existing application, vocabulary and review settings. With previous-sentence proofreading enabled, check a newly committed sentence once and offer the usual F9 marker. With **Only when requested**, wait for F9. Show corrections and optional style changes separately. Keep the transcript if review is unavailable or declined.
+- **Spoken instructions.** In **Rewrite** or **Draft a reply**, let the writer dictate directly into **Instruction or reply intent**. In [Jo's example](docs/playground.md#people), Jo says “Ask Maya if Saturday works instead. Do not confirm a meeting.” Jo reviews the intent, requests a draft and chooses whether to insert it. Preserve the incoming message and signature. Never send a reply.
+
+### Field and privacy rules
+
+Apply the [mode and field checks](#7-modes-and-privacy) before opening the microphone and again before insertion. In Code, require an explicit request and keep the wording literal. Keep the external speech helper off in Incognito and Private sessions. Passthrough and ineligible fields leave the shortcut with the host. Leaving the editor and its preview, switching modes, changing the document or selection, or losing permission stops recording and discards late results. Returning to the original position never revives a cancelled request.
+
+Keep audio in memory only during the request. Discard partial results on cancellation or completion. Store no recording or separate transcript history. The host keeps accepted text like any other edit. No network fallback, clipboard access or simulated keystrokes. Missing packs and unavailable microphones leave typing and the writing tools available.
+
+See the [implementation design](DESIGN.md#proposed-voice-input), [Playground examples](docs/playground.md#editing-after-dictation) and [voice milestones](docs/llm-keyboard-roadmap.md#10-shiftless-voice).

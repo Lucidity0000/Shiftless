@@ -4,6 +4,7 @@
 #include "japanese_cases.h"
 #include "mandarin_cases.h"
 #include "writing_cases.h"
+#include "voice.h"
 #include "../tests/typing_fixtures.h"
 #include "../tools/buffer.h"
 #include <algorithm>
@@ -265,6 +266,8 @@ std::optional<Action> token(View name) {
         if (keyword==L"rank") return Action{{},L"Rank",Op::rank};
         if (keyword==L"blur") return Action{{},L"Blur",Op::blur};
         if (keyword==L"nopanel") return Action{{},L"NoPanel",Op::noPanel};
+        if (keyword==L"cancelvoice") return Action{{},L"CancelVoice",Op::cancelVoice};
+        if (keyword==L"acceptvoice") return Action{{},L"AcceptVoice",Op::acceptVoice};
         if (keyword==L"shiftspace") return Action{{},L"ShiftSpace",Op::insert,L" "};
     } else {
         const auto digit=name.substr(colon+1);
@@ -273,7 +276,8 @@ std::optional<Action> token(View name) {
         static constexpr struct {View label; Op op;} operations[]={
             {L"Pick",Op::pick},{L"Word",Op::word},{L"Caret",Op::caret},{L"Select",Op::select},
             {L"Paste",Op::insert},{L"Expect",Op::expect},{L"At",Op::at},
-            {L"Choice",Op::choice},{L"Ghost",Op::ghost}
+            {L"Choice",Op::choice},{L"Ghost",Op::ghost},{L"Dictate",Op::dictate},
+            {L"Listen",Op::listen},{L"Partial",Op::partial},{L"Final",Op::final},{L"Preview",Op::voicePreview}
         };
         for (auto [label,op]:operations) if (keyword==lower(label))
             return Action{{},Text(label),op,Text(name.substr(colon+1))};
@@ -327,12 +331,13 @@ bool blocked(Buffer& b,const Action& action) {
     }
     return true;
 }
-bool perform(Buffer& b,const Action& action,View& description,uint64_t& ranked) {
+bool perform(Buffer& b,const Action& action,View& description,uint64_t& ranked,VoiceReplay& voice) {
     if (!b.policy.allows() || b.session.options().mode==Mode::literal) {
         description=b.policy.readOnly ? L"Read only" : L"Pass through";
         return blocked(b,action);
     }
     const View argument=action.argument;
+    if (!action.voiceEvent() && !action.checkpoint()) voice.cancel();
     switch (action.op) {
     case Op::caret:case Op::select:case Op::at: {
         const Text document=b.before+b.selected+b.after;
@@ -354,6 +359,24 @@ bool perform(Buffer& b,const Action& action,View& description,uint64_t& ranked) 
         b.insert(argument);
         b.panel();
         return true;
+    case Op::listen:case Op::partial:case Op::final:case Op::voicePreview:
+    case Op::cancelVoice:case Op::acceptVoice:case Op::dictate: {
+        Edit edit;
+        if (action.op==Op::dictate) {
+            edit=action.dictation(b.session,b.context());
+            if (!edit.write) return false;
+        } else {
+            description=L"Replay voice event";
+            if (!voice.step(action,b.session,b.context(),edit)) return false;
+            if (!edit.write) return true;
+        }
+        description=L"Accept fixed transcript";
+        b.session.blur();
+        b.before+=edit.text;
+        b.selected.clear();
+        b.panel();
+        return true;
+    }
     case Op::expect:
         description=L"Text matches";
         return b.before+b.selected+b.after==argument;
@@ -427,17 +450,17 @@ bool Case::redacted() const {
     return false;
 }
 
+static bool offset(View digits,size_t& n) {
+    if (digits.empty()) return false;
+    for (wchar_t c:digits) {
+        if (c<L'0' || c>L'9') return false;
+        const auto digit=size_t(c-L'0');
+        if (n>(SIZE_MAX-digit)/10) return false;
+        n=10*n+digit;
+    }
+    return true;
+}
 std::optional<Span> Action::range() const {
-    auto offset=[](View digits,size_t& n) {
-        if (digits.empty()) return false;
-        for (wchar_t c:digits) {
-            if (c<L'0' || c>L'9') return false;
-            const auto digit=size_t(c-L'0');
-            if (n>(SIZE_MAX-digit)/10) return false;
-            n=10*n+digit;
-        }
-        return true;
-    };
     Span span;
     const View arg=argument;
     auto colon=arg.find(L':');
@@ -458,8 +481,69 @@ bool Span::valid(View document) const {
            !splitPair(start) && !splitPair(start+length);
 }
 
+Edit Action::dictation(const Session& session,Context ctx) const {
+    if (op!=Op::dictate || !ctx.allowed() || session.panel().expanded) return {};
+    const auto& options=session.options();
+    if (options.mode==Mode::incognito || options.mode==Mode::literal) return {};
+    const View arg=argument;
+    const auto colon=arg.find(L':');
+    if (colon==View::npos) return {};
+    const auto tag=lower(arg.substr(0,colon));
+    const auto text=arg.substr(colon+1);
+    Text preview;
+    if (tag==L"spell") preview=voice::formatSpelling(text,ctx,options);
+    else {
+        if (tag!=L"en" && tag!=L"zh" && tag!=L"ja" && tag!=L"auto") return {};
+        preview=voice::format(text,tag==L"auto" ? View{} : View(tag),ctx,options,session.vocabulary());
+    }
+    if (preview.empty()) return {};
+    return Edit::replace(0,std::move(preview));
+}
+
+bool VoiceReplay::step(const Action& action,Session& session,Context ctx,Edit& edit) {
+    const auto mode=session.options().mode;
+    if (!ctx.allowed() || mode==Mode::literal || mode==Mode::incognito || !ctx.position) {
+        cancel();
+        return false;
+    }
+    if (active && ctx.stamp()!=anchor) cancel();
+    if (action.op==Op::voicePreview) return preview==action.argument;
+    if (action.op==Op::cancelVoice) {cancel();return true;}
+    if (action.op==Op::acceptVoice) {
+        if (!ready) return false;
+        edit=Edit::replace(0,std::move(preview));
+        cancel();
+        return true;
+    }
+    const View arg=action.argument;
+    auto colon=arg.find(L':');
+    size_t request=0;
+    if (!offset(arg.substr(0,colon),request) || !request) return false;
+    if (action.op==Op::listen) {
+        if (colon!=View::npos || active || request<=last || session.panel().expanded) return false;
+        last=active=request;
+        anchor=ctx.stamp();
+        session.blur();
+        return true;
+    }
+    if (colon==View::npos || request>last) return false;
+    if (request!=active || ready) return true; // Late, duplicate or cancelled.
+    const auto payload=arg.substr(colon+1);
+    if (action.op==Op::partial) {
+        if (payload.empty() || payload.find_first_of(L"\r\n")!=View::npos) return false;
+        preview=payload;
+        return true;
+    }
+    if (action.op!=Op::final) return false;
+    auto result=Action{{},{},Op::dictate,Text(payload)}.dictation(session,ctx);
+    if (!result.write) {cancel();return false;}
+    ready=true;
+    preview=std::move(result.text);
+    return true;
+}
+
 bool Action::checkpoint() const {
-    return op==Op::expect || op==Op::at || op==Op::choice || op==Op::ghost || op==Op::noPanel;
+    return op==Op::expect || op==Op::at || op==Op::choice || op==Op::ghost || op==Op::noPanel || op==Op::voicePreview;
 }
 bool Action::matches(const Panel& p) const {
     if (op==Op::noPanel) return !p.visible();
@@ -535,11 +619,12 @@ Result run(const Lexicon& lex,const Case& scenario,bool trace) {
     if (trace) result.steps.reserve(parsed.size());
     size_t index=0,remaining=1024*1024;
     uint64_t ranked=0;
+    VoiceReplay voice;
     for (const auto& action:parsed) {
         ++index;
         View description;
         const auto begin=Clock::now();
-        const bool ok=perform(buffer,action,description,ranked);
+        const bool ok=perform(buffer,action,description,ranked,voice);
         const double us=std::chrono::duration<double,std::micro>(Clock::now()-begin).count();
         if (trace) {
             const bool hidden=buffer.policy.sensitive;
@@ -547,11 +632,11 @@ Result run(const Lexicon& lex,const Case& scenario,bool trace) {
                       ok ? Text(description) : action.checkpoint() ? L"Mismatch" : L"Unavailable",{},us};
             // A custom long replay should not retain a quadratic amount of
             // text. Keep the action log but stop snapshotting after 2 MiB.
-            const size_t n=buffer.before.size()+buffer.selected.size()+buffer.after.size();
+            const size_t n=buffer.before.size()+buffer.selected.size()+buffer.after.size()+voice.preview.size();
             if (!hidden && n<=remaining) {
                 step.text=buffer.before+buffer.selected+buffer.after;
                 step.selection=Span{buffer.before.size(),buffer.selected.size()};
-                step.preview=preview(buffer.session.panel());
+                step.preview=voice.active ? voice.preview : preview(buffer.session.panel());
                 remaining-=n;
             }
             result.steps.push_back(std::move(step));

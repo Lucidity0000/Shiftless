@@ -16,6 +16,22 @@ bool eligible(const Session& s,Context c) {
         a.review && (a.correction || a.proofreading) && a.minConfidence<=90;
 }
 bool low(wchar_t c) {return c>=0xdc00 && c<=0xdfff;}
+// A sentence can end in a clock time. Keep the complete target for
+// proofreading and the number-preservation check, but assess code syntax
+// before a standalone H:MM or HH:MM instead of treating it as an identifier.
+bool technicalSentence(View text) {
+    if (!technical({text,{},{}})) return false;
+    if (!text.empty() && stops.find(text.back())!=View::npos) text.remove_suffix(1);
+    const auto space=text.find_last_of(L' ');
+    if (space==View::npos || space==0) return true;
+    const auto time=text.substr(space+1);
+    if (time.size()!=4 && time.size()!=5) return true;
+    const auto colon=time.size()-3;
+    if (time[colon]!=L':' || time.substr(0,colon).find_first_not_of(L"0123456789")!=View::npos ||
+        time.substr(colon+1).find_first_not_of(L"0123456789")!=View::npos || time[colon+1]>L'5' ||
+        (colon==2 && time.substr(0,2)>L"23")) return true;
+    return technical({text.substr(0,space),{},{}});
+}
 }
 
 Edit ReviewPreview::replacement(View value) const {
@@ -94,7 +110,7 @@ void BoundaryReview::observe(const Session& s,Context context) {
         target.remove_prefix(split+1);
     }
     while (target.starts_with(L' ')) target.remove_prefix(1);
-    if (target.size()<2 || technical({target,{},{}}) || s.rejected(target) ||
+    if (target.size()<2 || technicalSentence(target) || s.rejected(target) ||
         target.find_first_of(L"@/\\_=\t")!=View::npos) return;
     const auto anchor=c.position-(c.left.size()-end);
     if (end_==anchor && target==job_.original) return;

@@ -1,5 +1,6 @@
 #include "live.h"
 #include "cases.h"
+#include "rich_edit.h"
 #if MORI_WITH_LLM
 #include "markers.h"
 #endif
@@ -151,6 +152,7 @@ void Live::clearPending() {
 }
 void Live::reset(Options o,Policy policy,View left,View selection,View right) {
     if (!edit_) return;
+    replay_={};
     Text text;
     appendText(text,left);
     const auto start=LONG(text.size());
@@ -169,6 +171,7 @@ void Live::reset(Options o,Policy policy,View left,View selection,View right) {
     configure(o,policy,semantic_);
 }
 void Live::configure(Options o,Policy policy,bool semantic) {
+    replay_.cancel();
     clearPending();
     policy_=policy;
     semantic_=semantic;
@@ -196,6 +199,7 @@ void Live::interest(const WindowText& doc) {
 }
 void Live::refresh() {
     if (changing_ || !edit_) return;
+    replay_.cancel();
     const auto start=Clock::now();
     const auto doc=snapshot();
     if (!doc.position) {
@@ -278,6 +282,7 @@ bool Live::play(const Action& action) {
     if (!edit_) return false;
     const View arg=action.argument;
     if (action.op!=Op::key && action.op!=Op::insert && !allowed()) return false;
+    if (!action.voiceEvent() && !action.checkpoint()) replay_.cancel();
     switch (action.op) {
     case Op::blur:blur();return true;
     case Op::rank:return rank();
@@ -300,6 +305,31 @@ bool Live::play(const Action& action) {
             refresh();
         }
         return true;
+    case Op::listen:case Op::partial:case Op::final:case Op::voicePreview:
+    case Op::cancelVoice:case Op::acceptVoice:case Op::dictate: {
+        // The script supplies a synthetic result. No helper or audio device.
+        if (changing_ || options().mode==Mode::incognito ||
+            ((action.op==Op::dictate || action.op==Op::listen) && panel().expanded)) return false;
+        WindowText target;
+        if (!win::rich::snapshot(edit_,target)) return false;
+        Edit change;
+        if (action.op==Op::dictate) change=action.dictation(session_,target.view());
+        else {
+            if (!replay_.step(action,session_,target.view(),change)) return false;
+            if (action.op==Op::listen) clearPending();
+            if (!change.write) return true;
+        }
+        if (!change.write) return false;
+        changing_=true;
+        const bool written=win::rich::replace(edit_,target,change);
+        changing_=false;
+        if (!written) return false;
+        clearPending();
+        session_.blur();
+        refresh();
+        action_=L"Accepted fixed transcript";
+        return true;
+    }
     case Op::caret:case Op::select:case Op::at:case Op::expect: {
         // Only explicit replay operations inspect the synthetic document.
         // RichEdit ranges use CR, while scenario strings use LF.
@@ -365,6 +395,7 @@ void Live::forget() {
     action_=L"Personalization cleared";
 }
 void Live::blur() {
+    replay_.cancel();
     clearPending();session_.blur();
     action_=allowed() ? L"Context cleared" : policyAction(policy_);
     micros_=0;notify();

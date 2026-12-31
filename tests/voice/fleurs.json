@@ -1,0 +1,84 @@
+{
+  "source": "Google FLEURS, test split. Conneau et al., FLEURS: Few-shot Learning Evaluation of Universal Representations of Speech (2022). https://huggingface.co/datasets/google/fleurs",
+  "license": "CC BY 4.0 https://creativecommons.org/licenses/by/4.0/",
+  "audio": "https://github.com/handy-computer/transcribe.cpp/tree/fcdf11ce393741db1bf7a84c9d3b6d74c6684866/samples",
+  "references": "https://huggingface.co/datasets/google/fleurs/tree/70bb2e84b976b7e960aa89f1c648e09c59f894dd/data",
+  "changes": "Selected raw transcriptions from each locale's test.tsv (third column). Added evaluation annotations and joined three pairs in memory, with a space between references. Audio is not included.",
+  "directory": "transcribe.cpp-fcdf11ce393741db1bf7a84c9d3b6d74c6684866/samples",
+  "clips": [
+    {
+      "group": "en-clean",
+      "file": "fleurs-en.wav",
+      "origin": "en_us/1904/1003119935936341070.wav",
+      "samples": 168960,
+      "reference": "However, due to the slow communication channels, styles in the west could lag behind by 25 to 30 year.",
+      "numbers": ["25", "30"]
+    },
+    {
+      "group": "zh",
+      "file": "fleurs-zh.wav",
+      "origin": "cmn_hans_cn/1906/10026684690566417990.wav",
+      "samples": 166080,
+      "reference": "“这并不是告别。这是一个篇章的结束，也是新篇章的开始。”",
+      "negation": ["不是"],
+      "script": ["告别", "结束"]
+    },
+    {
+      "group": "zh",
+      "file": "zh-short.wav",
+      "origin": "cmn_hans_cn/1692/17639585860488007329.wav",
+      "samples": 176000,
+      "reference": "日本原子能机构表示，核电站检测出了放射性物质铯和碘。",
+      "technical": ["原子能", "铯", "碘"],
+      "script": ["机构", "核电站"]
+    },
+    {
+      "group": "ja",
+      "file": "fleurs-ja.wav",
+      "origin": "ja_jp/1828/10020345318418093976.wav",
+      "samples": 167040,
+      "reference": "インターネットで「敵対的環境コース」について検索すると、おそらく現地企業の住所が出てくるでしょう。",
+      "script": ["敵対的", "検索"]
+    },
+    {
+      "group": "ja",
+      "file": "ja-short.wav",
+      "origin": "ja_jp/1904/8296538110626558656.wav",
+      "samples": 175680,
+      "reference": "しかし、通信経路が遅いため、西欧のスタイルは25～30年遅れている可能性があります。",
+      "script": ["通信経路", "西欧"],
+      "numbers": ["25", "30"]
+    },
+    {
+      "group": "ja",
+      "file": "ja-long.wav",
+      "origin": "ja_jp/1936/9518252661993015549.wav",
+      "samples": 451200,
+      "reference": "ペリー氏は「テキサスに戻って、今夜のコーカスの結果を見極めし、この選挙戦で自分が進むべき道があるかどうかを判断する」と述べましたが、後に選挙戦に残り、1月21日のサウスカロライナ州の予備選に出馬すると述べました。",
+      "names": ["ペリー", "テキサス", "サウスカロライナ"],
+      "script": ["選挙戦", "判断"],
+      "numbers": ["1月21日"]
+    },
+    {
+      "group": "mixed",
+      "file": ["fleurs-en.wav", "fleurs-zh.wav"],
+      "anchors": {"en": "communication", "zh": "篇章"},
+      "script": ["告别", "结束"],
+      "translated": ["goodbye", "farewell", "通信渠道"]
+    },
+    {
+      "group": "mixed",
+      "file": ["fleurs-ja.wav", "fleurs-en.wav"],
+      "anchors": {"ja": "インターネット", "en": "communication"},
+      "script": ["敵対的", "検索"],
+      "translated": ["internet", "通信経路"]
+    },
+    {
+      "group": "mixed",
+      "file": ["fleurs-zh.wav", "fleurs-ja.wav"],
+      "anchors": {"zh": "篇章", "ja": "インターネット"},
+      "script": ["告别", "敵対的"],
+      "translated": ["互联网", "互聯網", "お別れ"]
+    }
+  ]
+}

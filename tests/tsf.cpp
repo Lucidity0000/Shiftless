@@ -1,6 +1,7 @@
 #include "tsf.h"
 #include "app_profile.h"
 #include "settings.h"
+#include "voice.h"
 #if MORI_WITH_LLM
 #include "assist.h"
 #endif
@@ -279,7 +280,7 @@ struct Modifiers {
 #define HR(call) do {const HRESULT h=(call); if (FAILED(h)) {std::printf("line %d %s failed 0x%08lx\n",__LINE__,#call,h);return 1;}}while(false)
 #define ASSERT(test) do {if (!(test)) {std::printf("line %d %s failed (%d locks, %d reads, %d writes)\n",__LINE__,#test,store.locks,store.reads,store.writes);return 1;}}while(false)
 
-int exercise(HMODULE dll,bool benchmark,bool modelbench,size_t baseline,size_t loaded) {
+int exercise(HMODULE dll,bool benchmark,bool modelbench,size_t baseline,size_t loaded,bool voiceTest) {
     const auto delta=[](size_t current,size_t start) {
         return static_cast<long long>(current)-static_cast<long long>(start);
     };
@@ -362,6 +363,121 @@ int exercise(HMODULE dll,bool benchmark,bool modelbench,size_t baseline,size_t l
     Modifiers mods;
     ASSERT(mods.set());
     BOOL eaten=TRUE;
+    if (voiceTest) {
+        // Use the hidden, non-registerable fixture DLL alone. This exercises
+        // the real TSF locks and synthetic store, without foreground changes.
+        ASSERT(!GetProcAddress(dll,"DllRegisterServer"));
+        mori::Lexicon empty(nullptr,0);
+        mori::Session session(empty);
+        mori::win::Settings settings;
+        mori::voice::Profile profile;
+        settings.load(session,Mode::writing,&profile);
+        profile.shortcutEnabled=true;
+        ASSERT(settings.save(session,true,&profile));
+        HR(processor->Activate(&router,id));ASSERT(router.routed);
+        HR(keys->OnSetFocus(TRUE));
+        auto popup=[&]() {
+            HWND h=nullptr;
+            while ((h=FindWindowExW(nullptr,h,L"#32770",nullptr))!=nullptr)
+                if (GetWindow(h,GW_OWNER)==store.hwnd && GetDlgItem(h,8102)) break;
+            return h;
+        };
+        auto wait=[&](auto done) {
+            const auto until=GetTickCount64()+3500;
+            while (!done() && GetTickCount64()<until) {dispatchPending();Sleep(4);}
+            return bool(done());
+        };
+        auto draft=[&] {
+            wchar_t text[240]{};
+            if (auto h=popup()) GetDlgItemTextW(h,8102,text,int(std::size(text)));
+            return std::wstring(text);
+        };
+        auto start=[&]() {
+            BOOL handled=FALSE;
+            if (!mods.set(true,true) || FAILED(keys->OnTestKeyDown(ctx.get(),'D',0,&handled)) ||
+                !handled || popup() || FAILED(keys->OnKeyDown(ctx.get(),'D',0,&handled)) || !handled ||
+                !mods.set()) return false;
+            return wait([&]{return draft()==L"first";});
+        };
+        auto stop=[&] {
+            BOOL handled=FALSE;
+            return SUCCEEDED(keys->OnTestKeyUp(ctx.get(),'D',0,&handled)) && handled &&
+                SUCCEEDED(keys->OnKeyUp(ctx.get(),'D',0,&handled)) && handled;
+        };
+        ASSERT(mods.set(true,true));
+        const int beforeReads=store.reads;
+        store.scope=IS_PASSWORD;
+        HR(keys->OnTestKeyDown(ctx.get(),'D',0,&eaten));ASSERT(!eaten);
+        HR(keys->OnKeyDown(ctx.get(),'D',0,&eaten));ASSERT(!eaten && !popup() && store.reads==beforeReads);
+        store.scope=IS_TEXT;
+        ASSERT(mods.set());
+        HR(Type(ctx.get(),L"").run(owner));
+        const auto initial=store.writes;
+        ASSERT(start() && store.text.empty() && store.writes==initial);
+        ASSERT(stop());
+        HR(keys->OnSetFocus(FALSE));HR(keys->OnSetFocus(TRUE));
+        dispatchPending();
+        ASSERT(!popup() && store.writes==initial);
+        ASSERT(start());
+        HR(Type(ctx.get(),L"changed").run(owner));
+        HR(Type(ctx.get(),L"").run(owner));
+        ASSERT(!popup() && store.text.empty());
+        ASSERT(start());
+        store.scope=IS_PASSWORD;
+        ASSERT(wait([&]{return !popup();}));
+        store.scope=IS_TEXT;
+        ASSERT(start());
+        HR(keys->OnKeyDown(ctx.get(),VK_ESCAPE,0,&eaten));ASSERT(eaten && !popup());
+        ASSERT(start() && stop());
+        ASSERT(wait([&]{return draft().starts_with(L"この function");}));
+        ASSERT(store.text.empty());
+        SendMessageW(popup(),WM_COMMAND,IDOK,0);
+        SetDlgItemTextW(popup(),8102,L"An unapproved revision.");
+        const auto waitUntil=GetTickCount64()+120;
+        while (GetTickCount64()<waitUntil) {dispatchPending();Sleep(3);}
+        ASSERT(store.text.empty() && popup());
+        SetDlgItemTextW(popup(),8102,L"The report is ready.");
+        const auto writes=store.writes;
+        SendMessageW(popup(),WM_COMMAND,IDOK,0);
+        SendMessageW(popup(),WM_COMMAND,IDOK,0);
+        ASSERT(store.writes==writes);
+        ASSERT(wait([&]{return !popup();}));
+        ASSERT(store.text==L"The report is ready." && store.writes==writes+1 &&
+               store.sel.acpStart==20 && store.sel.acpEnd==20);
+        HR(keys->OnKeyDown(ctx.get(),VK_RETURN,0,&eaten));ASSERT(store.writes==writes+1);
+        store.sel={4,10,{TS_AE_NONE,FALSE}};
+        ASSERT(start() && stop());
+        ASSERT(wait([&]{return draft().find(L"function")!=std::wstring::npos;}));
+        SetDlgItemTextW(popup(),8102,L"draft");
+        SendMessageW(popup(),WM_COMMAND,IDOK,0);
+        ASSERT(wait([&]{return !popup();}));
+        ASSERT(store.text==L"The draft is ready." && store.sel.acpStart==9 && store.sel.acpEnd==9);
+        ASSERT(start() && stop());
+        store.sel={0,0,{TS_AE_NONE,FALSE}};
+        ASSERT(wait([&]{return !popup();}));
+        ASSERT(store.text==L"The draft is ready.");
+        const auto protectedReads=store.reads;
+        SendMessageW(store.hwnd,EM_SETPASSWORDCHAR,'*',0);
+        ASSERT(mods.set(true,true));
+        HR(keys->OnTestKeyDown(ctx.get(),'D',0,&eaten));
+        ASSERT(!eaten && store.reads==protectedReads);
+        SendMessageW(store.hwnd,EM_SETPASSWORDCHAR,0,0);
+        ASSERT(mods.set());
+        HR(processor->Deactivate());
+        ASSERT(config.write("[applications]\nShiftlessTsfTests.exe=private\n"));
+        HR(processor->Activate(&router,id));
+        HR(keys->OnSetFocus(TRUE));
+        ASSERT(mods.set(true,true));
+        HR(keys->OnTestKeyDown(ctx.get(),'D',0,&eaten));
+        ASSERT(!eaten && !popup());
+        ASSERT(mods.set());
+        HR(processor->Deactivate());
+        HR(mgr->SetFocus(nullptr));
+        HR(doc->Pop(TF_POPF_ALL));
+        HR(mgr->Deactivate());
+        std::puts("TSF voice: policy, partial, cancellation, focus, stale session, exact-once edit and caret passed.");
+        return 0;
+    }
     for (DWORD mode : {TF_TMAE_UIELEMENTENABLEDONLY,TF_TMAE_SECUREMODE,TF_TMAE_CONSOLE}) {
         HR(processor->ActivateEx(&router,id,mode));ASSERT(!router.routed);
         const auto reads=store.reads;
@@ -706,7 +822,8 @@ int exercise(HMODULE dll,bool benchmark,bool modelbench,size_t baseline,size_t l
 int wmain(int argc,wchar_t** argv) {
     if (argc!=2 && argc!=3) return 2;
     const bool modelbench=argc==3 && std::wstring_view(argv[2])==L"modelbench";
-    if (argc==3 && !modelbench && std::wstring_view(argv[2])!=L"bench") return 2;
+    const bool voiceTest=argc==3 && std::wstring_view(argv[2])==L"voice";
+    if (argc==3 && !voiceTest && !modelbench && std::wstring_view(argv[2])!=L"bench") return 2;
 #if MORI_WITH_LLM
     if (modelbench && !mori::assist::available()) {
         std::puts("modelbench needs the optional local model beside ShiftlessTsfTests.exe. See tools/setup-model.ps1.");
@@ -723,7 +840,7 @@ int wmain(int argc,wchar_t** argv) {
     auto dll=LoadLibraryExW(argv[1],nullptr,LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR|LOAD_LIBRARY_SEARCH_SYSTEM32);
     if (!dll) return 3;
     const auto loaded=privateKiB();
-    auto status=exercise(dll,argc==3,modelbench,before,loaded);
+    auto status=exercise(dll,argc==3 && !voiceTest,modelbench,before,loaded,voiceTest);
     if (status==0) {
         auto check=std::bit_cast<decltype(&DllCanUnloadNow)>(GetProcAddress(dll,"DllCanUnloadNow"));
         if (!check || check()!=S_OK) {status=4;std::printf("DLL still in use after TSF deactivation\n");}

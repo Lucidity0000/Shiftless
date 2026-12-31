@@ -27,6 +27,8 @@ The checked behaviors have coverage in the local Windows build for the tested pa
 | **P2** | Adaptive personalization |
 | **P2** | Advanced configuration and performance optimization |
 
+The [Shiftless Voice milestones](#10-shiftless-voice) cover optional multilingual dictation for Classic and LLM. The LLM edition adds assisted review, rewriting and reply drafts.
+
 ## 1. Context-aware autocomplete
 
 - [x] Fill gaps inside a word using both sides of the caret. For example, insert only `ti` at `ques|ons` to form `questions`.
@@ -127,6 +129,64 @@ The [keyboard specification](../spec.md#2-keyboard-and-editing) requires deliber
 - [ ] Preserve formatting and caret position when correcting an earlier passage.
 - [x] Keep inference offline and preserve restricted-field protections.
 - [x] Benchmark accuracy, false corrections, latency and keystrokes saved in all three languages.
+
+## 10. Shiftless Voice
+
+Follow the [voice specification](../spec.md#11-shiftless-voice) and [host integration design](../DESIGN.md#proposed-voice-input). English, Mandarin Chinese, Japanese and mixed-language speech are core 0.4.0 requirements. English is the first usability priority. Preserve original languages and technical terms through formatting and editing. Translation requires an explicit request.
+
+### P0 · Dictate into Shiftless Pad
+
+- [x] Cover the keyboard side of dictation with six [Dictation edits](playground.md#editing-after-dictation) in both editions. Verify fixed transcripts in the reference buffer and native RichEdit control.
+- [x] Implement [separate pack archives](voice-models.md), a native speech helper, concurrent WinMM capture and local decoding, hold and toggle, cancellation, editable previews and one RichEdit undo group. Test partial, duplicate, late and failed results in the hidden Pad.
+- [x] Compare Cohere Transcribe 2 and Nano, Qwen3-ASR 1.7B and 0.6B, SenseVoice Small, Whisper Large v3 Turbo and the English Parakeet V2 baseline on [small public and synthetic sets](performance.md#shiftless-voice). Select a provisional developer pack.
+- [x] Exercise capture with a simulated WinMM driver, including a partial trailing buffer, a stalled or disconnected device, revocation during startup, recording and stopping, recovery and the duration cap. Compare real accented English, conversation and spontaneous Mandarin–English speech in the [extended audio benchmark](performance.md#spontaneous-speech-and-accented-english).
+- [ ] Verify microphone startup, visible latency, physical disconnect, operating system permission changes and recovery with a consenting speaker. Expand the evaluation with spontaneous Japanese switches and independent technical dictation.
+- [x] Replay 15 Voice sessions in the Playground, including partial and duplicate results, cancellation and stale replies. Keep 1–2,750 unchanged.
+
+### P1 · Alternate between speech and keys
+
+- [x] Replay 20 [Voice formatting](playground.md#editing-after-dictation) cases in the reference buffer and RichEdit. Preserve the first 2,730 IDs. Include the four mixed-language examples, Simplified, Taiwan, Hong Kong, Japanese kanji, F2 spelling, Tab and manual review.
+- [x] Navigate known homophones in Pad with F4 and Shift+F4. Recompute positions after an edit and offer numbered choices. Test local ranking for meet/meat, 權利/權力, 权利/权力 and 橋/箸 without automatic replacement.
+- [x] Apply region-aware formatting to likely Mandarin spans without requiring a language tag. Protect Japanese titles and names in mixed input. Run the multilingual packs on common natural speech samples.
+- [ ] Improve natural switching, conversational English and technical vocabulary. Check selected languages and scripts by human review, including regional variants and Japanese names that share Han characters.
+
+- [x] Add live capture to the Playground and [TSF processor](windows.md#optional-voice-typing), configurable hold/toggle, an editable preview, selection checks and opt-in insertion for plain dictation. Verify the return to keyboard tools and completion in the Playground. Exercise the hidden TSF store through the fixture helper.
+- [x] Discard stale and duplicate results after changes to the document, selection, editor, active application, preview revision or permission state in the automated hosts. Check that an edit and its reversal cannot restore an old request.
+- [ ] Verify original styles, caret and undo grouping in compatible installed editors. Undo subsequent typing separately from the dictated insertion. Test Code, Private, passthrough and unlisted applications.
+
+#### Voice controls in both editions
+
+Pad and Playground expose the following controls. TSF reads the saved per-edition settings and uses a separate preview. The checks cover the source builds and test fixtures. Installed editors and live recognition still require the checks above.
+
+Use fixed recognition results to test the [preview rules](../DESIGN.md#resolving-a-voice-preview) independently of microphone quality. Then repeat with live speech. Keep these checks separate from the existing six post-insertion replays.
+
+- [x] **B · Uncertain words.** Collect competing decoder tokens on the CPU Cohere path, validate offsets, offer numbered choices and navigate both ways. Drop hints overlapping a manual edit. Retain manual alternatives for packs without usable scores.
+- [x] **C · Spoken aliases.** Add, scope and remove literal aliases with Shift+F2. Test local priority, fallback and isolation from typed snippets.
+- [x] **E · Programming identifiers.** Rank camelCase, snake_case and PascalCase by nearby examples. Keep literal text until the user explicitly chooses.
+- [x] **G · Spelling mode.** Dictate letters or spell a preview selection. Cancel a second request without losing the first preview.
+- [x] **H · Application and context.** Exercise Writing, Chat and Code, regional spelling, context on and off, and local ranking of homophones. Enforce restricted-field rules.
+- [x] **J · Adaptive recognition.** Verify opt-in local ranking, scoped recovery after restart, undo, deletion, session-only use and isolated Playground preferences. Adapt choices without updating model weights.
+
+### P2 · Use the existing LLM writing tools
+
+- [x] Let Pad dictate directly into the Rewrite or Draft a reply instruction field. Keep generation and insertion separate. Verify the document stays unchanged during instruction capture. Exercise existing post-commit proofreading in Pad.
+- [x] Add optional proofreading, rewriting and explicit translation of a voice preview. Check script changes, negation, identifiers and protected words. Applying a suggestion changes only the draft preview.
+
+- [x] Compare manual F9 and automatic previous-sentence review on the [Maya and Grace trials](playground.md#people). Offer an explicit weekday self-correction as an optional edit.
+- [x] Use a fixed spoken intent for Jo’s Saturday request. Verify the local model proposes a question without making a commitment, preserves the incoming message and signature and allows one undo.
+- [ ] Measure time to a correct final message, unintended translations and manual corrections with real writers in all three languages. Validate assistance quality beyond the fixed scenarios.
+
+### Voice acceptance targets
+
+Use the same consented multilingual clips for each eligible local model. Include varied accents, short commands spoken as text, technical names and self-corrections. Score the transcript before optional cleanup. Compare time to a correct final message against keyboard-only entry, including manual corrections in both runs.
+
+| Measure | Proposed target or check |
+| --- | --- |
+| English word error rate | At most 5% on clean speech and 10% on conversational speech. Report names, numbers and negation errors separately. |
+| Mandarin, Japanese and mixed speech | [Provisional evaluation goals](performance.md#spontaneous-speech-and-accented-english) are ≤10% Mandarin CER, ≤5% Japanese CER, ≤15% spontaneous Mandarin–English MER, ≥90% retention per language, ≥95% correct marked spellings and zero flagged translations. Validate them on independent recordings. Measure manual effort and time separately. |
+| Interactive latency | On a warm model, target a first visible partial within 500 ms of speech onset. From stop to final transcript, target a median of 500 ms or less and p95 of 1.5 s or less. Time optional rewriting separately. |
+| Keyboard responsiveness | Repeat the [typing latency checks](../spec.md#10-release-checks) while the helper is busy. Report CPU and GPU runs, cold start, peak memory and idle use after unloading. |
+| Privacy and recovery | No audio or live transcript in logs, traces or exports. Run the existing typing suite with voice disabled. Test microphone loss, helper failure and cancellation during recognition. |
 
 ## Verification
 

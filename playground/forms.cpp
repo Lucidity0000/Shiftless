@@ -52,8 +52,12 @@ void value(HWND d,int id,View v,size_t limit) {
 }
 constexpr struct { View name,token; } shortcuts[]={
     {L"Move caret",L"{Caret:0}"},{L"Select by start and length",L"{Select:0:4}"},
+    {L"Fixed transcript",L"{Dictate:auto:text}"},{L"Spelled letters",L"{Dictate:spell:M A E}"},
     {L"Paste sample text",L"{Paste:text}"},{L"Line break",L"{Newline}"},
     {L"Literal space",L"{ShiftSpace}"},{L"Literal tab",L"{LiteralTab}"},{},
+    {L"Start fixed request",L"{Listen:1}"},{L"Deliver partial",L"{Partial:1:text}"},
+    {L"Deliver final",L"{Final:1:auto:text}"},{L"Check voice preview",L"{Preview:text}"},
+    {L"Insert voice preview",L"{AcceptVoice}"},{L"Cancel voice preview",L"{CancelVoice}"},{},
     {L"Check full text",L"{Expect:text}"},{L"Check start and length",L"{At:0:0}"},
     {L"Check active choice",L"{Choice:橋}"},{L"Check completion",L"{Ghost: for your time}"},
     {L"Check no suggestions",L"{NoPanel}"},{},
@@ -65,7 +69,9 @@ void insertAction(HWND input,View token) {
     DWORD start=0;
     SendMessageW(input,EM_GETSEL,WPARAM(&start),0);
     SendMessageW(input,EM_REPLACESEL,TRUE,LPARAM(token.data()));
-    auto colon=token.find(L':');
+    const bool transcript=token.starts_with(L"{Dictate:") || token.starts_with(L"{Partial:") ||
+                          token.starts_with(L"{Final:");
+    auto colon=transcript ? token.rfind(L':') : token.find(L':');
     if (colon!=View::npos)
         SendMessageW(input,EM_SETSEL,start+colon+1,start+token.size()-1);
     SetFocus(input);
@@ -244,6 +250,14 @@ bool checkForms(HWND owner,Live& editor) {
     insertAction(input,L"{Caret:0}");
     SendMessageW(input,EM_REPLACESEL,TRUE,LPARAM(L"2"));
     ok=ok && field(dialog,FIELD_KEYS)==L"Hi{Caret:2}!";
+    SetWindowTextW(input,L"");
+    insertAction(input,L"{Dictate:auto:text}");
+    SendMessageW(input,EM_REPLACESEL,TRUE,LPARAM(L"こんにちは"));
+    ok=ok && field(dialog,FIELD_KEYS)==L"{Dictate:auto:こんにちは}";
+    SetWindowTextW(input,L"");
+    insertAction(input,L"{Final:1:auto:text}");
+    SendMessageW(input,EM_REPLACESEL,TRUE,LPARAM(L"你好"));
+    ok=ok && field(dialog,FIELD_KEYS)==L"{Final:1:auto:你好}";
     DestroyWindow(dialog);
     dialog=CreateDialogParamW(instance,MAKEINTRESOURCEW(WORD_DIALOG),owner,wordProc,LPARAM(&editor));
     if(!dialog) return false;

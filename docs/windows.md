@@ -1,6 +1,6 @@
 # Windows text service
 
-Shiftless 0.3 is an **unsigned x64 development build**. The portable editor works immediately. The separate Windows text service, `Shiftless.dll`, implements a single TSF keyboard profile for English, Japanese and Chinese input. It has no background installer. Unpacking and testing the kit leave your keyboard list unchanged.
+Shiftless is an **unsigned x64 development build**. The portable editor works immediately. The separate Windows text service, `Shiftless.dll`, implements a single TSF keyboard profile for English, Japanese and Chinese input. It has no background installer. Unpacking and testing the kit leave your keyboard list unchanged.
 
 Keep **Shiftless Classic** and **Shiftless LLM** in separate directories. Each edition has its own `Shiftless.dll`, test harness and preferences. Both use the same Windows keyboard identity, so register only one edition at a time. Run each harness with the DLL from its own directory.
 
@@ -24,6 +24,14 @@ In Shiftless LLM, with the local model installed beside the test executable, run
 ```
 
 The second pass runs up to 500 measured sentences, stopping early if the model finishes. It reports the time to a completed review and the helper process's peak memory separately. It fails if the local model cannot produce a response. The harness never displays the response or applies it to the typing test.
+
+## Optional voice typing
+
+In v0.4.0 source builds, install the [voice pack](voice-models.md) beside `Shiftless.dll`. In the matching edition of Pad, press **Shift+F2** and enable a hold or toggle shortcut. Reactivate the keyboard in an eligible host. The default shortcut letter is D with Ctrl+Shift. Leave the shortcut off in applications that already use it.
+
+With hold enabled, release the letter to finish. In toggle mode, repeat the shortcut. **Esc** cancels. Review the text in the popup, edit it or inspect **Choices**, then use **Enter** or **Insert**. If the host loses its original focus, changes the document, refuses a lock or cannot supply an absolute position, Shiftless discards the pending write. The text store controls native undo grouping and formatting. Live voice is disabled for private, passthrough, unlisted and restricted fields.
+
+The source-only `voice_tsf` test loads a separate fixture DLL and a synthetic speech child. It uses real TSF edit sessions and a hidden store without installing the keyboard or starting a microphone. Test the installed UI and undo behavior in the intended editor with a disposable document before relying on this development build.
 
 ## Which applications receive input assistance
 

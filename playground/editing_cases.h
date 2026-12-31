@@ -107,5 +107,108 @@ inline void appendEditingCases(std::vector<Case>& all) {
     b.add(L"Tab after leaving a field",L"A focus change hides the completion. The first Tab can refresh it without inserting it.",
           L"Thank you{Ghost: for your time}{Blur}{NoPanel}{Tab}{Expect:Thank you}{Ghost: for your time}",
           L"Thank you");
+
+    // Each Paste stands in for an accepted transcript. No microphone or model is needed.
+    b.group=L"Dictation edits";
+    b.add(L"Finish a report request",L"Use the sample transcript to rank the Tab ending. Replace only file and check the final period.",
+          L"{Paste:The report is ready.}{Space}Please send{Rank}{Ghost: me the file}{Tab}."
+          L"{Select:40:4}{Paste:updated report}{At:54:0}",L"The report is ready. Please send me the updated report.");
+    b.add(L"Fill a gap",L"Insert the transcript before the existing space. Keep the rest of the sentence intact.",
+          L"Please send the file.{Caret:11}{Paste: me}{At:14:0}",L"Please send me the file.");
+    b.add(L"Supply a different ending",L"Dismiss the suggestion with Esc. Insert the sample ending once.",
+          L"Thank you{Ghost: for your time}{Esc}{Paste: for the patch.}{At:24:0}",L"Thank you for the patch.");
+    b.add(L"Keep an acronym",L"Keep PR in the transcript. Expand the shortcut only when typing pr.",
+          L"{Word:pr=pull request}{Paste:Open a PR.}{Expect:Open a PR.} Check the pr.",L"Open a PR. Check the pull request.");
+    b.add(L"Choose a synonym",L"Select fast in the transcript. Use F7 to replace it with quick and check the caret.",
+          L"{Paste:Send a fast reply.}{Select:7:4}{F7}{Pick:quick}{At:12:0}",L"Send a quick reply.");
+    b.add(L"Review before accepting",L"Open F9 on the transcript. Check that the sentence stays unchanged until you pick a correction.",
+          L"{Paste:She go to work.}{F9}{Expect:She go to work.}{Pick:She goes to work.}",L"She goes to work.");
+
+    // Feed fixed recognition results through the same formatter as Pad.
+    b.group=L"Voice formatting";
+    b.add(L"Reschedule the design review",L"Add spaces around the English phrase. Keep the Japanese name and verb.",
+          L"{Dictate:auto:明天的design review改到三點，田中さんにも伝えて。}",
+          L"明天的 design review 改到三點，田中さんにも伝えて。").options.traditional=true;
+    b.add(L"Confirm a meeting",L"An English language hint still permits Mandarin in the same sentence.",
+          L"{Dictate:en:please幫我確認一下meeting schedule.}",
+          L"Please 幫我確認一下 meeting schedule.").options.traditional=true;
+    b.add(L"Asynchronous function",L"Separate two English technical terms from the Japanese particles.",
+          L"{Dictate:ja:このfunctionはasynchronousです.}",L"この function は asynchronous です。");
+    b.add(L"A Japanese title in Taiwan",L"Convert the Mandarin text and keep the spelling of the quoted meeting title.",
+          L"{Dictate:zh:我把开发进度放在「開発会議」的meeting notes里了。}",
+          L"我把開發進度放在「開発会議」的 meeting notes 裡了。").options.traditional=true;
+    b.add(L"Inside in Hong Kong",L"Compare regional spellings. Check both readings of 发 in this fixed transcript.",
+          L"{Dictate:zh:头发和发展都在里面}",L"頭髮和發展都在裏面。").options=Options{.traditional=true,.hongKong=true};
+    b.add(L"Back to Simplified",L"Use the Simplified preference for a Mandarin transcript in Traditional characters.",
+          L"{Dictate:zh:頭髮和發展都在裏面}",L"头发和发展都在里面。");
+    b.add(L"Switch after a sentence",L"Preserve Japanese kanji and apply Taiwan spelling in the next sentence.",
+          L"{Dictate:ja:開発会議は明日。请确认里面的文件。}",L"開発会議は明日。請確認裡面的文件。").options.traditional=true;
+    b.add(L"Japanese punctuation",L"Format the comma and exclamation point after Japanese text.",
+          L"{Dictate:ja:こんにちは,世界!}",L"こんにちは、世界！");
+    b.add(L"Write a complete reply",L"Writing mode adds a capital letter and a period to a new sentence.",
+          L"{Dictate:en:looks good}",L"Looks good.");
+    b.add(L"Send a casual reply",L"Chat mode capitalizes the same phrase and leaves off the final period.",
+          L"{Dictate:en:looks good}",L"Looks good").options.mode=Mode::chat;
+    b.add(L"Keep an identifier",L"Keep the exact identifier in Code and type the call syntax after it.",
+          L"{Dictate:en:get_user_by_id}(id)",L"return get_user_by_id(id)",L"return ").options.mode=Mode::code;
+    b.add(L"Inside an existing sentence",L"Use the surrounding words to remove a redundant capital and period.",
+          L"{Dictate:en:Looks good.}{At:20:0}",L"The draft looks good to me.",L"The draft ",L"",L" to me.");
+    b.add(L"Add a missing word",L"Add just one leading space. The space before the file stays in place.",
+          L"Please send the file.{Caret:11}{Dictate:en:Me.}{At:14:0}",L"Please send me the file.");
+    b.add(L"Preserve a personal name",L"Use the saved F2 spelling for Shiftless. Expand pr only when typed.",
+          L"{Word:shiftless=Shiftless}{Word:pr=pull request}{Dictate:en:open a PR for shiftless}"
+          L"{Expect:Open a PR for Shiftless.} Check the pr.",L"Open a PR for Shiftless. Check the pull request.");
+    b.add(L"Dictate, type and revise",L"Use the first transcript to rank the typed request. Replace one word after Tab.",
+          L"{Dictate:en:the report is ready}{Space}Please send{Rank}{Ghost: me the file}{Tab}."
+          L"{Select:40:4}{Dictate:en:Updated report.}{At:54:0}",L"The report is ready. Please send me the updated report.");
+    b.add(L"Meet at five",L"Keep the recognized verb in a pickup request and preserve the time.",
+          L"{Dictate:en:meet}{At:11:0}",L"Please meet me at five.",L"Please ",L"",L" me at five.");
+    b.add(L"Meat pies",L"Keep the recognized noun in a dinner order and preserve the suffix.",
+          L"{Dictate:en:meat}{At:14:0}",L"Bring the meat pies.",L"Bring the ",L"",L" pies.");
+    b.add(L"Spell a name",L"Replace just May with the spelled name Mae. The greeting and comma stay intact.",
+          L"{Dictate:spell:M A E}{At:9:0}",L"Hello Mae, welcome!",L"Hello ",L"May",L", welcome!");
+    b.add(L"Review a fixed transcript",L"After formatting, use F9 to inspect the correction before applying it.",
+          L"{Dictate:en:she go to work}{F9}{Expect:She go to work.}{Pick:She goes to work.}",L"She goes to work.");
+    b.add(L"Switch back to Pinyin",L"Type a Mandarin greeting after an English transcript, then dictate a Japanese line.",
+          L"{Dictate:en:hello}{Newline}nihao!{Newline}{Dictate:ja:こんにちは}",L"Hello.\n你好！\nこんにちは。");
+
+    b.group=L"Voice sessions";
+    b.add(L"Review a partial",L"Check the provisional text without editing the document. Insert the final version once.",
+          L"{Listen:1}{Partial:1:look}{Preview:look}{Partial:1:looks good}{Expect:}{Final:1:en:looks good}"
+          L"{Preview:Looks good.}{Expect:}{AcceptVoice}{At:11:0}",L"Looks good.");
+    b.add(L"Preserve a selected word",L"The original selection survives until the replacement is approved.",
+          L"{Listen:1}{Partial:1:new}{At:9:4}{Final:1:en:updated report.}{At:9:4}{Preview:updated report}"
+          L"{Expect:Send the file.}{AcceptVoice}{At:23:0}",L"Send the updated report.",L"Send the ",L"file",L".");
+    b.add(L"Cancel while listening",L"Cancel the partial and ignore a late final result.",
+          L"{Listen:1}{Partial:1:two}{CancelVoice}{Final:1:en:two}{Preview:}{At:3:0}",L"One",L"One");
+    b.add(L"Cancel during review",L"Discard a ready transcript without changing the highlighted name.",
+          L"{Listen:1}{Final:1:spell:M A E}{Preview:Mae}{CancelVoice}{Preview:}{At:6:3}",L"Hello May!",L"Hello ",L"May",L"!");
+    b.add(L"Ignore duplicate results",L"Neither an older partial nor another final may overwrite the ready result.",
+          L"{Listen:1}{Final:1:ja:こんにちは}{Partial:1:こん}{Final:1:ja:こんばんは}{Preview:こんにちは。}"
+          L"{AcceptVoice}{Final:1:ja:こんにちは}{Preview:}",L"こんにちは。");
+    b.add(L"Resume typing instead",L"The first typed character cancels recognition and stays in the draft.",
+          L"{Listen:1}{Partial:1:new}Hello{Final:1:en:new}{Preview:}",L"Hello");
+    b.add(L"Move away and back",L"Returning the caret to its original position cannot revive a stale result.",
+          L"{Listen:1}{Caret:0}{Caret:5}{Final:1:en:hello}{Preview:}{At:5:0}",L"Draft",L"Draft");
+    b.add(L"Leave the field",L"Clear active context and reject the final text after focus loss.",
+          L"{Listen:1}{Partial:1:開発}{Blur}{Final:1:ja:開発会議}{Preview:}",L"Notes",L"Notes");
+    b.add(L"Restart before a late result",L"A late result from request 1 cannot replace request 2.",
+          L"{Listen:1}{CancelVoice}{Listen:2}{Partial:2:你好}{Final:1:en:hello}{Preview:你好}"
+          L"{Final:2:zh:你好,世界!}{Preview:你好，世界！}{AcceptVoice}",L"你好，世界！");
+    b.add(L"Complete after acceptance",L"After the transcript is committed, type the next phrase and rank its ending.",
+          L"{Listen:1}{Final:1:en:the report is ready}{AcceptVoice} Please send{Rank}{Ghost: me the file}{Tab}.",
+          L"The report is ready. Please send me the file.");
+    b.add(L"Reparse after acceptance",L"Use F6 to fix a misspelled term in Code mode.",
+          L"{Listen:1}{Final:1:en:computr}{AcceptVoice}{F6}{Pick:computer}",L"computer").options.mode=Mode::code;
+    b.add(L"Find a synonym after acceptance",L"Select just fast and request a replacement with F7.",
+          L"{Listen:1}{Final:1:en:a fast reply}{AcceptVoice}{Select:2:4}{F7}{Pick:quick}",L"A quick reply.");
+    b.add(L"Translate only when asked",L"Check the original English first. Use F8 for a single selected word.",
+          L"{Listen:1}{Final:1:en:my friend}{AcceptVoice}{Expect:My friend.}{Select:3:6}{F8}{Pick:友達}",L"My 友達.");
+    b.add(L"Review after acceptance",L"F9 proposes a correction and waits for confirmation.",
+          L"{Listen:1}{Final:1:en:she go to work}{AcceptVoice}{F9}{Expect:She go to work.}{Pick:She goes to work.}",
+          L"She goes to work.");
+    b.add(L"Insert a technical phrase",L"Check both added spaces around a missing English term before insertion.",
+          L"{Listen:1}{Final:1:auto:design review}{Preview: design review }{At:3:0}{AcceptVoice}{At:18:0}",
+          L"明天的 design review 改到三點。",L"明天的",L"",L"改到三點。");
 }
 } // namespace mori::play

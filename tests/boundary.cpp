@@ -103,6 +103,19 @@ void delayed(const Lexicon& lex) {
     b.session.configure(remapped);b.before=L"This will effect the outcome.";observe();
     CHECK(wait(review,b) && review.caption().starts_with(L"F11 "));
     review.clear();b.session.configure(o);
+    for (auto clock:{L"5:30.",L"23:59!",L"08:00?"}) {
+        b.before=Text(L"Ravi, please meat me at ")+clock;
+        observe();
+        auto marker=wait(review,b);
+        CHECK(marker && marker->proposal.text==Text(L"Ravi, please meet me at ")+clock);
+        review.clear();
+    }
+    for (auto token:{L"24:00.",L"5:60.",L"12:3.",L"abc12:00.",L"v2.3.",L"code_name 5:30."}) {
+        b.before=Text(L"Please meat me at ")+token;
+        observe();
+        CHECK(!review.pending());
+        review.clear();
+    }
     for (View trigger:{L" ",L",",L";",L":",L".",L"!",L"?",L"，",L"、",L"；",L"：",L"。",L"！",L"？",L"\r",L"\r\n"}) {
         review.clear();
         b.before=L"Please meat me";

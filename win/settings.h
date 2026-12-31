@@ -1,5 +1,6 @@
 #pragma once
 #include "mori.h"
+namespace mori::voice {class Profile;}
 namespace mori::win {
 #if MORI_WITH_LLM
 inline constexpr wchar_t profileName[]=L"profile.dat";
@@ -14,9 +15,10 @@ class Settings {
     std::vector<uint8_t> snapshot_;
     bool ready_=false;
     uint64_t savedRevision_=0;
+    std::shared_ptr<const voice::Profile> savedVoice_;
 public:
-    void load(Session&,Mode) noexcept;
-    bool save(const Session&,bool explicitChange=false) noexcept;
+    void load(Session&,Mode,voice::Profile* voice=nullptr) noexcept;
+    bool save(const Session&,bool explicitChange=false,const voice::Profile* voice=nullptr) noexcept;
     bool healthy() const {return ready_;}
 };
 }

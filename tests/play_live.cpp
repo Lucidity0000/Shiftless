@@ -119,6 +119,17 @@ void replayErrors(Live& editor) {
     }
     editor.blur();
     CHECK(!editor.play(actions(L"{Pick:橋}").front()) && !editor.panel().visible());
+
+    const auto dictate=actions(L"{Dictate:en:updated report.}").front();
+    editor.reset({},{},L"Send the ",L"file",L".");
+    CHECK(editor.play(dictate) && editor.snapshot().left==L"Send the updated report" && editor.snapshot().right==L".");
+    CHECK(SendMessageW(editor.hwnd(),EM_UNDO,0,0));
+    CHECK(GetWindowTextLengthW(editor.hwnd())==14 && editor.play(actions(L"{Expect:Send the file.}").front()));
+    editor.reset({},{},L"shi");
+    CHECK(editor.key({Key::reparse}) && editor.panel().expanded);
+    CHECK(!editor.play(dictate) && editor.panel().expanded && editor.snapshot().left==L"shi");
+    editor.reset({},{},L"Text",Text(SelectionLimit+1,L'x'));
+    CHECK(!editor.play(dictate) && !SendMessageW(editor.hwnd(),EM_CANUNDO,0,0));
 }
 void replay(HWND parent,Live& editor,const Lexicon& lex) {
     editor.configure({},{},false);
@@ -151,7 +162,7 @@ void replay(HWND parent,Live& editor,const Lexicon& lex) {
                 const Span actual{size_t(range.cpMin),size_t(range.cpMax-range.cpMin)};
                 const auto text=document();
                 const bool sameText=text==expected.text;
-                const bool samePanel=preview(editor.panel())==expected.preview;
+                const bool samePanel=editor.replayPreview()==expected.preview;
                 if (!ok || !sameText || !samePanel || expected.selection!=actual) {
                     std::printf("Case %zu step %zu: action=%d text=%d panel=%d selection=%zu:%zu (expected %zu:%zu)\n",
                         index,step+1,ok,sameText,samePanel,actual.start,actual.length,
@@ -363,6 +374,18 @@ int wmain() {
     CHECK(!a.snapshot().position && !a.key({Key::review}) && !a.panel().visible());
     replayErrors(a);
     original=reinterpret_cast<WNDPROC>(SetWindowLongPtrW(a.hwnd(),GWLP_WNDPROC,LONG_PTR(monitor)));
+    const auto dictate=actions(L"{Dictate:auto:sample}").front();
+    const auto events=actions(L"{Listen:1}{Partial:1:part}{Final:1:zh:您好}{Preview:}{CancelVoice}{AcceptVoice}");
+    a.reset({.mode=Mode::incognito},{},L"private");
+    reads=0;
+    CHECK(!a.play(dictate) && !reads && !SendMessageW(a.hwnd(),EM_CANUNDO,0,0));
+    for (const auto& action:events) CHECK(!a.play(action) && !reads);
+    a.reset({},{},L"composing");
+    SendMessageW(a.hwnd(),WM_IME_STARTCOMPOSITION,0,0);
+    reads=0;
+    CHECK(!a.play(dictate) && !reads);
+    for (const auto& action:events) CHECK(!a.play(action) && !reads);
+    SendMessageW(a.hwnd(),WM_IME_ENDCOMPOSITION,0,0);
     for (auto p:{Policy{true},Policy{false,true},Policy{false,false,true},
         Policy{false,false,false,true},Policy{false,false,false,false,true},Policy{}}) {
         Options o{p.allows()?Mode::literal:Mode::writing};
@@ -371,8 +394,9 @@ int wmain() {
         enter(a,L" nihao ");a.poll();a.refresh();
         CHECK(!a.snapshot().position && !a.key({Key::reparse}) && !a.rank());
         CHECK(!a.panel().visible() && !a.addWord(L"mori",L"森"));
-        for (const auto& action:actions(L"{Caret:0}{Select:0:1}{At:0:0}{Expect:test}{Ghost:secret}{Choice:x}{NoPanel}"))
+        for (const auto& action:actions(L"{Caret:0}{Select:0:1}{At:0:0}{Expect:test}{Ghost:secret}{Choice:x}{NoPanel}{Dictate:zh:您好}"))
             CHECK(!a.play(action));
+        for (const auto& action:events) CHECK(!a.play(action));
         CHECK(reads==0);
         wchar_t buf[24]{};
         GetWindowTextW(a.hwnd(),buf,24);

@@ -1,5 +1,7 @@
 #define MORI_DESK_RESOURCE
 #include "desk.h"
+#include "rich_edit.h"
+#include "pad_review.h"
 #include "assist.h"
 #include <commctrl.h>
 #include <richedit.h>
@@ -33,7 +35,8 @@ constexpr struct {
     {IDC_PARAGRAPH,&Assistance::paragraph},{IDC_SPACE,&Assistance::space},
     {IDC_PUNCTUATION,&Assistance::punctuation},{IDC_TRUSTED,&Assistance::trusted}
 };
-constexpr unsigned pollTimer=1;
+constexpr unsigned pollTimer=1,speechTimer=2;
+constexpr size_t instructionLimit=512;
 Action initialAction(Key key) {
     switch (key) {
     case Key::reparse:return Action::reconsider;
@@ -80,66 +83,12 @@ Text lines(View text) {
     }
     return value;
 }
-bool readRich(HWND edit,WindowText& out,bool expand) {
-    out={};
-    if (!IsWindowEnabled(edit) || (GetWindowLongPtrW(edit,GWL_STYLE)&(ES_PASSWORD|ES_READONLY))) return false;
-    CHARRANGE r{};
-    SendMessageW(edit,EM_EXGETSEL,0,LPARAM(&r));
-    if (r.cpMin<0 || r.cpMax<r.cpMin || r.cpMax-r.cpMin>LONG(PassageLimit)) return false;
-    auto read=[&](LONG first,LONG last) {
-        if (first==last) return Text{};
-        Text value(size_t(last-first)+1,0);
-        TEXTRANGEW range{{first,last},value.data()};
-        const auto n=SendMessageW(edit,EM_GETTEXTRANGE,0,LPARAM(&range));
-        value.resize(size_t(std::clamp<LRESULT>(n,0,last-first)));
-        return value;
-    };
-    out.left=read(std::max<LONG>(0,r.cpMin-LONG(expand ? PassageLimit : LeftLimit)),r.cpMin);
-    out.selected=read(r.cpMin,r.cpMax);
-    out.right=read(r.cpMax,r.cpMax+LONG(expand ? PassageLimit : RightLimit));
-    out.position=uint64_t(r.cpMin)+1;
-    return out.selected.size()==size_t(r.cpMax-r.cpMin);
-}
-bool matches(const WindowText& actual,const WindowText& expected) {
-    const bool left=expected.left.size()==LeftLimit ? actual.left.ends_with(expected.left) : actual.left==expected.left;
-    const bool right=expected.right.size()==RightLimit ? actual.right.starts_with(expected.right) : actual.right==expected.right;
-    return actual.position==expected.position && actual.selected==expected.selected && left && right;
-}
 }
 
-bool Desk::snapshot(HWND edit,WindowText& out) {return readRich(edit,out,false);}
-bool Desk::expanded(HWND edit,WindowText& out) {return readRich(edit,out,true);}
+bool Desk::snapshot(HWND edit,WindowText& out) {return rich::snapshot(edit,out,PassageLimit);}
+bool Desk::expanded(HWND edit,WindowText& out) {return rich::snapshot(edit,out,PassageLimit,true);}
 bool Desk::replace(HWND edit,const WindowText& expected,const Edit& change) {
-    WindowText now;
-    const bool wide=change.before>LeftLimit || change.after>RightLimit ||
-        expected.left.size()>LeftLimit || expected.right.size()>RightLimit;
-    if (!change.write || !readRich(edit,now,wide) || !matches(now,expected) ||
-        now.left.size()<change.before || now.right.size()<change.after) return false;
-    const LONG caret=LONG(now.position-1);
-    CHARRANGE target{caret-LONG(change.before),caret+LONG(now.selected.size()+change.after)};
-    if (change.trailing) {
-        if (change.appendToSelection || change.trailing>change.before || change.after || !now.selected.empty()) return false;
-        target.cpMax-=LONG(change.trailing);
-    }
-    if (change.appendToSelection) {
-        if (change.before || change.after) return false;
-        target.cpMin=target.cpMax;
-    }
-    GETTEXTLENGTHEX query{GTL_NUMCHARS|GTL_PRECISE,1200};
-    const auto size=SendMessageW(edit,EM_GETTEXTLENGTHEX,WPARAM(&query),0);
-    const auto limit=SendMessageW(edit,EM_GETLIMITTEXT,0,0);
-    if (limit>0 && size-(target.cpMax-target.cpMin)+LRESULT(change.text.size())>limit) return false;
-    // A single undoable replacement, separated from adjacent typing groups.
-    SendMessageW(edit,EM_STOPGROUPTYPING,0,0);
-    SendMessageW(edit,EM_EXSETSEL,0,LPARAM(&target));
-    SendMessageW(edit,EM_REPLACESEL,TRUE,LPARAM(change.text.c_str()));
-    if (change.trailing) {
-        auto pos=target.cpMin+LONG(change.text.size()+change.trailing);
-        CHARRANGE restored{pos,pos};
-        SendMessageW(edit,EM_EXSETSEL,0,LPARAM(&restored));
-    }
-    SendMessageW(edit,EM_STOPGROUPTYPING,0,0);
-    return true;
+    return rich::replace(edit,expected,change,PassageLimit);
 }
 
 struct Desk::State : std::enable_shared_from_this<State> {
@@ -153,7 +102,16 @@ struct Desk::State : std::enable_shared_from_this<State> {
     HWND window{},editor{};
     std::optional<Action> initial;
     std::optional<ReviewPreview> marker;
-    bool loading=true,pending=false,model=false,compact=false,toneChosen=false;
+    Dictation dictation;
+    struct Instruction {
+        Text before;
+        DWORD start{},end{};
+        Action action{};
+        bool stopping=false;
+    };
+    std::optional<Instruction> spoken;
+    int fullWidth=0;
+    bool loading=true,pending=false,model=false,compact=false,toneChosen=false,closing=false;
     Job job;
     Result result;
     ULONGLONG started{};
@@ -200,6 +158,8 @@ struct Desk::State : std::enable_shared_from_this<State> {
         put(IDOK,L"&Preview");
     }
     void finish(Edit change={}) {
+        closing=true;
+        stopInstruction();
         cancel();
         // TSF hosts can observe focus changes synchronously and invalidate
         // this request. Keep the window identifiable until focus returns.
@@ -376,7 +336,9 @@ struct Desk::State : std::enable_shared_from_this<State> {
         selected.reserve(alt.changes.size());
         for (size_t i=0;i<alt.changes.size();++i)
             selected.push_back(send(IDC_EDITS,LB_GETSEL,i)>0);
-        return combine(job,alt,selected);
+        auto value=combine(job,alt,selected);
+        if (dictation.preview && !draft::preserves(job,value)) return job.original;
+        return value;
     }
     void updatePreview() {
         const auto* alt=chosen();
@@ -387,7 +349,7 @@ struct Desk::State : std::enable_shared_from_this<State> {
         if (alt && job.request.action==Action::complete)
             put(IDC_EDITS_HINT,insertionHint(job,value));
         enable(IDC_APPLY,editable);
-        enable(IDC_REMEMBER,editable && !insertion() && !privateMode() && !job.original.empty() &&
+        enable(IDC_REMEMBER,!dictation.preview && editable && !insertion() && !privateMode() && !job.original.empty() &&
                !value.empty() && job.original.size()<=120 && value.size()<=120 &&
                job.original.find_first_of(L"\r\n\t")==Text::npos && value.find_first_of(L"\r\n\t")==Text::npos);
     }
@@ -417,7 +379,8 @@ struct Desk::State : std::enable_shared_from_this<State> {
                 L"Select a message and enter your intended response. Insert adds the draft after the selection. It never sends a message." :
                 partial ? L"Choose the full completion, first word or first phrase. Insert adds only the text in the preview." :
                 L"Compare alternatives above. Apply replaces only the original target. Cancel leaves the document and selection unchanged.";
-            put(IDC_EDITS_HINT,hint);
+            put(IDC_EDITS_HINT,dictation.preview ?
+                L"Apply changes the voice preview only. Check names, terms and meaning before inserting." : hint);
         }
         show(IDC_PARTIAL,partial);
         show(IDC_ALL,separate);
@@ -434,6 +397,95 @@ struct Desk::State : std::enable_shared_from_this<State> {
         enable(IDC_ANOTHER,false);
         choose();
     }
+    bool canDictate() const {
+        if (!dictation.eligible || privateMode()) return false;
+        const auto action=Action(index(IDC_TASK));
+        return (action==Action::reply || action==Action::rewrite) && allowed(session.options(),action) &&
+            IsWindowEnabled(field(IDC_INSTRUCTION)) &&
+            !(GetWindowLongPtrW(field(IDC_INSTRUCTION),GWL_STYLE)&(ES_READONLY|ES_PASSWORD)) &&
+            dictation.eligible();
+    }
+    void voiceButton() {
+        if (!dictation.eligible) return;
+        RECT edit{},button{};
+        GetWindowRect(field(IDC_INSTRUCTION),&edit);
+        GetWindowRect(field(IDC_DICTATE),&button);
+        if (!fullWidth) fullWidth=edit.right-edit.left;
+        const bool showVoice=canDictate();
+        SetWindowPos(field(IDC_INSTRUCTION),nullptr,0,0,showVoice ? button.left-edit.left-6 : fullWidth,
+                     edit.bottom-edit.top,SWP_NOZORDER|SWP_NOMOVE|SWP_NOACTIVATE);
+        show(IDC_DICTATE,showVoice);
+    }
+    void stopInstruction() {
+        if (!spoken) return;
+        spoken.reset();
+        KillTimer(window,speechTimer);
+        dictation.cancel();
+        put(IDC_DICTATE,L"Voice");
+        put(IDC_PROGRESS,L"Dictation stopped. The instruction is unchanged.");
+    }
+    void toggleInstruction() {
+        if (spoken) {
+            if (spoken->stopping || !canDictate()) {stopInstruction();return;}
+            spoken->stopping=true;
+            dictation.stop();
+            put(IDC_DICTATE,L"Cancel");
+            put(IDC_PROGRESS,L"Transcribing locally…");
+            return;
+        }
+        if (!canDictate()) return;
+        SetFocus(field(IDC_DICTATE));
+        Instruction request;
+        request.action=Action(index(IDC_TASK));
+        request.before=get(IDC_INSTRUCTION);
+        send(IDC_INSTRUCTION,EM_GETSEL,WPARAM(&request.start),LPARAM(&request.end));
+        if (request.end<request.start || request.end>request.before.size() ||
+            request.end-request.start>SelectionLimit) {
+            put(IDC_PROGRESS,L"Select up to 256 units of the instruction to replace.");
+            return;
+        }
+        if (!dictation.start()) {
+            put(IDC_PROGRESS,L"Voice unavailable. Check microphone access and the local speech pack.");
+            return;
+        }
+        spoken=std::move(request);
+        clearPreview();
+        put(IDC_DICTATE,L"Stop");
+        put(IDC_PROGRESS,L"Recording the instruction only. Click Stop to review or press Esc to cancel.");
+        if (!SetTimer(window,speechTimer,30,nullptr)) stopInstruction();
+    }
+    void pollInstruction() {
+        if (!spoken) return;
+        if (!canDictate() || spoken->action!=Action(index(IDC_TASK))) {stopInstruction();return;}
+        DWORD start{},end{};
+        send(IDC_INSTRUCTION,EM_GETSEL,WPARAM(&start),LPARAM(&end));
+        if (start!=spoken->start || end!=spoken->end || get(IDC_INSTRUCTION)!=spoken->before) {
+            stopInstruction();return;
+        }
+        auto event=dictation.poll();
+        if (!event) return;
+        if (event->kind==voice::Kind::partial) {
+            if (!spoken->stopping) put(IDC_PROGRESS,L"Recording   ·   "+singleLine(event->text));
+            return;
+        }
+        if (event->kind==voice::Kind::error) {
+            stopInstruction();put(IDC_PROGRESS,event->text);return;
+        }
+        const View before=spoken->before;
+        const auto value=dictation.format(*event,{before.substr(0,start),before.substr(start,end-start),
+                                                   before.substr(end),{},uint64_t(start)+1});
+        const bool fits=!value.empty() && before.size()-(end-start)+value.size()<=instructionLimit;
+        stopInstruction();
+        if (!fits) {
+            put(IDC_PROGRESS,L"No usable instruction within 512 units. Try a shorter phrase.");
+            return;
+        }
+        // A normal editable instruction. Only the user's subsequent Preview
+        // and Apply actions can request generation and change the document.
+        send(IDC_INSTRUCTION,EM_REPLACESEL,TRUE,LPARAM(value.c_str()));
+        SetFocus(field(IDC_INSTRUCTION));
+        put(IDC_PROGRESS,L"Review the instruction, then choose Preview.");
+    }
     void submit(bool another=false) {
         marker.reset();
         const auto version=another ? job.request.version+1 : 0;
@@ -441,6 +493,8 @@ struct Desk::State : std::enable_shared_from_this<State> {
         Request req;
         req.action=Action(index(IDC_TASK));
         req.scope=Scope(index(IDC_SCOPE));
+        if (dictation.preview && (!dictation.preview() || initial!=req.action ||
+                                  req.scope!=Scope::selection)) return;
         req.target=Language(index(IDC_TARGET));
         req.tone=Tone(index(IDC_TONE));
         req.literal=checked(IDC_LITERAL);
@@ -449,7 +503,7 @@ struct Desk::State : std::enable_shared_from_this<State> {
         req.version=version;
         WindowText wide;
         const bool expanded=req.scope==Scope::sentence || req.scope==Scope::paragraph;
-        if (expanded && expand && (!expand(wide) || !window || !matches(wide,text))) {
+        if (expanded && expand && (!expand(wide) || !window || !rich::matches(wide,text))) {
             if (window) put(IDC_PROGRESS,L"The field changed or can’t be read. Close and request a new preview.");
             return;
         }
@@ -470,6 +524,7 @@ struct Desk::State : std::enable_shared_from_this<State> {
         put(IDC_CONTEXT,job.left.empty() && job.right.empty() ? L"Only the target below" :
             singleLine(job.left)+L"  [target]  "+singleLine(job.right));
         if (!job) {put(IDC_INFO,lines(job.error));put(IDC_PROGRESS,L"Nothing changed.");return;}
+        if (dictation.preview) draft::protect(job,dictation.preserve);
         started=GetTickCount64();
         desk.engine_.submit(job,0,true);
         pending=true;
@@ -483,6 +538,17 @@ struct Desk::State : std::enable_shared_from_this<State> {
         if (!pending) return;
         auto output=desk.engine_.poll();
         if (!output) return;
+        if (dictation.preview) {
+            if (!dictation.preview()) {DestroyWindow(window);return;}
+            std::erase_if(output->alternatives,[&](const auto& choice){return !draft::preserves(job,choice.text);});
+            if (job.request.action==Action::review && result.alternatives.empty()) {
+                auto day=draft::correctedDay(job.original);
+                if (!day.empty()) output->alternatives.insert(output->alternatives.begin(),
+                    Alternative{std::move(day),L"Spoken correction · keep the second day",{}});
+            }
+            if (output->alternatives.empty() && !output->interim && result.alternatives.empty())
+                output->message=L"No safe change suggested. Keep the transcript or edit it directly.";
+        }
         pending=output->interim;
         if (!pending) {
             KillTimer(window,pollTimer);
@@ -521,6 +587,7 @@ struct Desk::State : std::enable_shared_from_this<State> {
         choose();
     }
     void remember() {
+        if (dictation.preview) return;
         const auto* alt=chosen();
         if (!alt || privateMode()) return;
         const auto value=proposed(*alt);
@@ -538,6 +605,13 @@ struct Desk::State : std::enable_shared_from_this<State> {
     void accept(bool keep) {
         const auto* alt=chosen();
         if (!alt || !allowed(session.options(),job.request.action)) return;
+        if (dictation.preview) {
+            if (keep || !dictation.preview()) {finish();return;}
+            auto value=proposed(*alt);
+            if (!value.empty() && value!=job.original && draft::preserves(job,value))
+                finish(Edit::replace(0,std::move(value)));
+            return;
+        }
         if (keep) session.reject(job.original);
         for (size_t i=0;i<alt->changes.size();++i) {
             const auto& c=alt->changes[i];
@@ -560,6 +634,15 @@ struct Desk::State : std::enable_shared_from_this<State> {
         return initialTone(session,Action(index(IDC_TASK)),script(text.selected.empty() ? text.left : text.selected));
     }
     void action(int id,int code) {
+        if (id==IDC_DICTATE) {
+            if (code==BN_CLICKED) toggleInstruction();
+            else if (code==BN_KILLFOCUS) stopInstruction();
+            return;
+        }
+        if (spoken) {
+            stopInstruction();
+            if (id==IDCANCEL || id==IDOK) return;
+        }
         if (id==IDCANCEL) {finish();return;}
         if (id==IDC_ALTERNATIVE && code==CBN_SELCHANGE) {choose();return;}
         if ((id==IDC_EDITS && code==LBN_SELCHANGE) || (id==IDC_PARTIAL && code==CBN_SELCHANGE)) {
@@ -570,6 +653,7 @@ struct Desk::State : std::enable_shared_from_this<State> {
             ((id==IDC_LITERAL || id==IDC_MODEL) && code==BN_CLICKED)) {
             if (id==IDC_TONE) toneChosen=true;
             if (id==IDC_TASK) {
+                voiceButton();
                 enable(IDC_MODEL,model || (compact && Action(index(IDC_TASK))==Action::complete));
                 if (!toneChosen) send(IDC_TONE,CB_SETCURSEL,int(defaultTone()));
             }
@@ -611,7 +695,14 @@ struct Desk::State : std::enable_shared_from_this<State> {
         combo(IDC_TONE,tones,int(defaultTone()));
         combo(IDC_SCRIPT,scripts,!options.traditional ? 0 : options.hongKong ? 2 : 1);
         combo(IDC_PARTIAL,partial);
-        send(IDC_INSTRUCTION,EM_SETLIMITTEXT,512);
+        send(IDC_INSTRUCTION,EM_SETLIMITTEXT,instructionLimit);
+        if (dictation.preview) {
+            SetWindowTextW(window,L"Shiftless Voice   /   Review the transcript");
+            enable(IDC_TASK,false);
+            enable(IDC_SCOPE,false);
+            show(IDC_REMEMBER,false);
+        }
+        voiceButton();
         check(IDC_MODEL,model || compact);
         enable(IDC_MODEL,model || (compact && Action(index(IDC_TASK))==Action::complete));
         if (marker) {
@@ -668,7 +759,7 @@ struct Desk::State : std::enable_shared_from_this<State> {
         try {
             switch (msg) {
             case WM_INITDIALOG:
-                if (IsWindowVisible(GetWindow(h,GW_OWNER))) {
+                if (IsWindowVisible(GetWindow(h,GW_OWNER)) || self->dictation.modelTrial) {
                     const auto& models=self->session.options().models;
                     self->model=models.qwen() && available();
                     self->compact=models.compact() && typingAvailable();
@@ -686,12 +777,22 @@ struct Desk::State : std::enable_shared_from_this<State> {
                     else self->action(LOWORD(w),HIWORD(w));
                 }
                 return TRUE;
-            case WM_TIMER:if (w==pollTimer) self->ready();return TRUE;
+            case WM_TIMER:
+                if (w==pollTimer) self->ready();
+                if (w==speechTimer) self->pollInstruction();
+                return TRUE;
+            case WM_ACTIVATE:
+                if (LOWORD(w)==WA_INACTIVE) {
+                    self->stopInstruction();
+                    if (self->dictation.preview && !self->closing) {DestroyWindow(h);return TRUE;}
+                }
+                break;
             case WM_CLOSE:self->finish();return TRUE;
             case WM_ACTIVATEAPP:
                 if (!w) {DestroyWindow(h);return TRUE;}
                 break;
             case WM_NCDESTROY:
+                self->stopInstruction();
                 self->cancel();
                 SetWindowLongPtrW(h,DWLP_USER,0);
                 self->window=nullptr;
@@ -699,6 +800,7 @@ struct Desk::State : std::enable_shared_from_this<State> {
                 break;
             }
         } catch (...) {
+            self->stopInstruction();
             self->cancel();
             if (self->window) self->put(self->settings() ? IDC_STATUS : IDC_PROGRESS,
                 L"Local assistance unavailable. Close this window or try again.");
@@ -709,7 +811,7 @@ struct Desk::State : std::enable_shared_from_this<State> {
 Desk::Desk()=default;
 Desk::~Desk() {close();}
 bool Desk::open(HWND owner,Session& session,WindowText snapshot,Key key,Writer writer,Changed changed,Expand expand,
-                std::optional<Action> initial,std::optional<ReviewPreview> marker) {
+                std::optional<Action> initial,std::optional<ReviewPreview> marker,Dictation dictation) {
     close();
     if (!IsWindow(owner) || session.options().mode==Mode::literal ||
         (key!=Key::cancel && !session.options().assist.enabled)) return false;
@@ -719,6 +821,7 @@ bool Desk::open(HWND owner,Session& session,WindowText snapshot,Key key,Writer w
     auto state=std::make_shared<State>(*this,session,std::move(snapshot),key,
             std::move(writer),std::move(changed),std::move(expand));
     state->initial=initial;
+    state->dictation=std::move(dictation);
     if (key==Key::review && !initial && state->text.selected.empty()) state->marker=std::move(marker);
     state->editor=GetFocus();
     state_=state;

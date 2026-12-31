@@ -128,6 +128,7 @@ void App::showChildren() {
         SendMessageW(child,WM_SETFONT,WPARAM(fonts.get(i==Code?17:mw<520?20:23,400,i==Code)),TRUE);
         move(child,editorRect,page==Editor && i==room);
     }
+    voiceLayout();
     SendMessageW(search,WM_SETFONT,WPARAM(fonts.get(15)),TRUE);
     move(search,searchRect,page==Library);
 }
@@ -139,6 +140,7 @@ void App::focus(){
     else SetFocus(window);
 }
 void App::navigate(Page target) {
+    speech().cancel();
 #if MORI_WITH_LLM
     desk.close();
     if (page!=target) watched=-1;
@@ -155,6 +157,8 @@ int App::hit(int x,int y) const {
 void App::command(int id) {
     if (!id) return;
     status.clear();
+    if (page==Editor && id>=VoiceStart && id<=VoiceSetup) {voiceCommand(id);return;}
+    if (speech().active()) speech().cancel();
     if (id>=Nav && id<Nav+int(PageCount)) {navigate(Page(id-Nav));return;}
     if (id==Help) {
         MessageBoxW(window,L"Ctrl+1   Live editor     Ctrl+2   Scenarios     Ctrl+3   Benchmarks"
@@ -165,6 +169,8 @@ void App::command(int id) {
           L"Live editor\r\nEach environment has a separate draft and learning session. Click a suggestion or use ↑ / ↓ and Enter. "
           L"Tab accepts a completion. Esc dismisses. Shift+Space inserts a literal space. Backspace restores an automatic edit. "
           L"F2 adds a local word. Ctrl+Shift+F12 toggles passthrough.\r\n"
+          L"Voice starts local dictation. Stop to edit, Enter to insert, Esc to cancel. Shift+F2 opens voice settings. "
+          L"Ctrl+Shift+F2 starts spelling. F4 selects an uncertain word. Alt+Down opens its choices.\r\n"
 #if MORI_WITH_LLM
           L"Ctrl+Shift+F10 opens LLM settings. Ctrl+Shift+F11 pauses or resumes predictions. With assistance on, use F9 to review underlined text, Shift+F6–F9 for regular tools or Ctrl+Shift+Space to continue.\r\n"
 #else
@@ -210,7 +216,7 @@ void App::command(int id) {
             if (!host.policy().allows() || host.options().mode==Mode::incognito || host.options().mode==Mode::literal)
                 message(L"Personal words are off in this mode.");
             else if (makeWord(window,host)) message(L"Word added for this session.");
-        } else if (id==Forget) {host.forget();message(L"Cleared this editor’s personal words and preferences.");}
+        } else if (id==Forget) {host.forget();resetVoice(room);message(L"Cleared this editor’s personal words and preferences.");}
         else if (id>=Option && id<=ZhuyinInput) {
             Options o=host.options();
             if (id==Option) o.automatic=!o.automatic;
@@ -267,7 +273,7 @@ void App::command(int id) {
                 if (!results[current] || results[current]->steps.empty()) runCurrent();
                 const int n=int(results[current]->steps.size());
                 if(step==n) traceTo(0);
-                playing=n>0;if(playing) SetTimer(window,2,195,nullptr);
+                playing=n>0;if(playing) SetTimer(window,3,195,nullptr);
             } else if (id==PrevTrace) traceTo(step-1);
             else if (id==NextTrace) traceTo(step+1);
             else if (id==FullTrace && results[current]) traceDialog(window,data[current],*results[current]);
@@ -319,6 +325,7 @@ bool App::init() {
     polls=6;SetTimer(window,1,25,nullptr);return true;
 }
 bool App::keydown(const MSG& m) {
+    if (page==Editor && voiceKey(m)) return true;
     if (m.message!=WM_KEYDOWN && !(m.message==WM_SYSKEYDOWN && m.wParam==VK_F10 &&
         !(m.lParam&(1L<<29)))) return false;
     const auto key=m.wParam;
@@ -398,13 +405,15 @@ LRESULT App::process(UINT msg,WPARAM wp,LPARAM lp) {
     int x=fonts.logical(GET_X_LPARAM(lp)), y=fonts.logical(GET_Y_LPARAM(lp));
     switch (msg) {
     case WM_CREATE:return init()?0:-1;
+    case WM_ACTIVATE:if (initialized && LOWORD(wp)==WA_INACTIVE) speech().cancel();break;
     case WM_ACTIVATEAPP:
         if (!wp && initialized) {
+            speech().cancel();
             closeDesk();
             if (page==Editor) live().blur();
         } else if (wp && initialized && page==Editor) live().refresh();
         break;
-    case WM_SIZE: if(wp!=SIZE_MINIMIZED) layout();return 0;
+    case WM_SIZE: if(wp!=SIZE_MINIMIZED) layout();else if (initialized) speech().cancel();return 0;
     case WM_GETMINMAXINFO:
         reinterpret_cast<MINMAXINFO*>(lp)->ptMinTrackSize={fonts.px(936),fonts.px(596)};return 0;
     case WM_DPICHANGED:{
@@ -418,10 +427,13 @@ LRESULT App::process(UINT msg,WPARAM wp,LPARAM lp) {
     case WM_PAINT:{PAINTSTRUCT p{};auto dc=BeginPaint(window,&p);render(dc);EndPaint(window,&p);return 0;}
     case WM_PRINTCLIENT:render(HDC(wp));return 0;
     case WM_COMMAND:
+        if (initialized && HWND(lp)==speech().preview && HIWORD(wp)==EN_CHANGE) {
+            speech().edited();repaint();return 0;
+        }
         if (LOWORD(wp)==searchId && HIWORD(wp)==EN_CHANGE) {filter();repaint();}
         if (HIWORD(wp)==EN_CHANGE && LOWORD(wp)>=firstEditor && LOWORD(wp)<firstEditor+RoomCount) {
             if (auto& host=states[LOWORD(wp)-firstEditor].host) {
-                if (LOWORD(wp)==firstEditor+room && !host->changing_) closeDesk();
+                if (LOWORD(wp)==firstEditor+room && !host->changing_) {speech().cancel();closeDesk();}
                 host->refresh();
             }
         }
@@ -430,7 +442,13 @@ LRESULT App::process(UINT msg,WPARAM wp,LPARAM lp) {
         const auto* hdr=reinterpret_cast<NMHDR*>(lp);
         if (hdr->code==EN_SELCHANGE && hdr->idFrom>=firstEditor && hdr->idFrom<firstEditor+RoomCount)
             if (auto& host=states[hdr->idFrom-firstEditor].host) {
-                if (hdr->idFrom==UINT_PTR(firstEditor+room) && !host->changing_) closeDesk();
+                if (hdr->idFrom==UINT_PTR(firstEditor+room) && !host->changing_) {
+                    if (speech().active()) {
+                        if (speech().matches(reinterpret_cast<SELCHANGE*>(lp)->chrg)) return 0;
+                        speech().cancel();
+                    }
+                    closeDesk();
+                }
                 host->refresh();
             }
         return 0;
@@ -445,9 +463,10 @@ LRESULT App::process(UINT msg,WPARAM wp,LPARAM lp) {
         return 0;
     case WM_TIMER:
         if (wp==1) tick();
-        if (wp==2) {
+        if (wp==win::PadVoice::Timer && speech().active()) voiceTick();
+        if (wp==3) {
             if (playing && page==Library) {traceTo(step+1);repaint();}
-            if (!playing) KillTimer(window,2);
+            if (!playing) KillTimer(window,3);
         }
         if (wp==9) {status.clear();KillTimer(window,9);repaint();}
         return 0;
@@ -502,6 +521,7 @@ LRESULT App::process(UINT msg,WPARAM wp,LPARAM lp) {
         return 0;
     }
     case WM_DESTROY:
+        speech().cancel();
         initialized=false;
 #if MORI_WITH_LLM
         desk.close();labJob.reset();

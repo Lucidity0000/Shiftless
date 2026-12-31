@@ -41,6 +41,19 @@ The Inspector shows candidate scores, bounded surrounding text and a recent list
 
 The context view shows up to 96 UTF-16 units on the left, 256 selected and 24 on the right. Incognito hides personal entries and disables learning and event history. The field gate in Safety checks simulates host policy. It is an ordinary visible edit control. **Use synthetic text only and never type real secrets.** A blocked mode prevents Shiftless from reading the field. The playground exercises local behavior without interacting with games, security software or actual password fields.
 
+### Optional live voice
+
+Both v0.4.0 source editions can use a [local speech pack](../README.md#shiftless-voice) installed beside **ShiftlessPlayground.exe**. Use a public or made-up example. Windows must allow desktop microphone access. The helper starts only when you request a recording. Missing packs and microphone errors leave keyboard input available.
+
+1. Select an editable environment such as **Mixed languages** and click **Clear**. Click **Voice**, speak a short sentence and click **Stop**. A partial result may appear below the editor while the document stays unchanged.
+2. Edit the finished preview. **F4** and **Shift+F4** move between uncertain words and known homophones. Open **Choices** or press **Alt+Down** to inspect alternatives, choose an identifier style, restore the original transcript or spell a selection again. **Spell** or **Ctrl+Shift+F2** starts a new recording in spelling mode.
+3. Press **Enter** or click **Insert** to replace the original selection in one edit. **Ctrl+Z** undoes that edit. Press **Esc** to discard a recording or preview. During a spelling correction, **Esc** first returns to the previous preview.
+4. Continue typing in the same editor. Try **Tab** for a completion or select one word and press **F7**. Use **F8** for a translation. Dictation itself keeps the spoken languages.
+
+The sliders beside **Spell** or **Shift+F2** open settings for this environment. Choose an installed pack, enable a hold or toggle shortcut, or add a spoken alias. Shortcut activation, correction learning and insertion on release start off. With learning enabled, accepted spelling corrections in Writing and Chat can influence later suggestions. A matching undo withdraws the contribution. Use the settings to inspect or remove preferences. Each environment keeps separate settings in memory. **Reset sample** or closing the app clears them.
+
+Changing the document, selection, focus, environment or field policy cancels the pending request. Incognito, Passthrough and blocked fields disable voice. Finish a system composition or dismiss an open choice list before starting. The Events list records operation names and timings. Live audio and transcript text stay out of event history and exports. Accepted text becomes ordinary editor content and can appear in the Inspector.
+
 ### Optional writing tools in the LLM edition
 
 Select **LLM off** in the live editor or press **Ctrl+Shift+F10**. Enable assistance for this environment and choose the allowed actions. The settings, vocabulary and styles stay in this session. The Playground keeps saved profiles and shared ranking disabled. **Rules only** means the local generative model is unavailable.
@@ -49,13 +62,16 @@ With assistance enabled, **F6–F9** open a preview. **Shift+F6–F9** go direct
 
 ## Scenarios
 
-**Ctrl+2** opens **2,724 scenarios** in either edition. Use **Ctrl+F** to search within a group by title, hint, visible starting text, keystrokes or expected result. For example, search for `shi` in **Pinyin** to compare how the same reading fits different sentences. **F5** runs the whole library. The button beneath the list runs the current filter.
+**Ctrl+2** opens **2,765 scenarios** in either source build. The v0.3.0 downloads include 2,724. Use **Ctrl+F** to search within a group by title, hint, visible starting text, keystrokes or expected result. For example, search for `shi` in **Pinyin** to compare how the same reading fits different sentences. **F5** runs the whole library. The button beneath the list runs the current filter.
 
 | Groups to try | What to compare |
 | --- | --- |
 | Editing | Replace an earlier word, move the caret back and rerank the same reading. Try **Update the context** to compare 箸 and 橋. |
 | Multiline | Review only the last line, replace text across paragraphs or edit a tab-separated table cell. |
 | Checkpoints | Verify a preview before accepting it, a selection after dismissal or a spelling before and after undo. |
+| [Dictation edits](#editing-after-dictation) | Alternate between a fixed transcript, typed words, Tab completion and selected corrections. |
+| [Voice formatting](#editing-after-dictation) | Apply the Pad formatter to fixed English, Mandarin, Japanese and mixed results. Inspect the resulting text, spelling and caret. |
+| [Voice sessions](#editing-after-dictation) | Step through partial and final results, cancellation, stale replies and the return to keyboard editing. |
 | Pinyin, Zhuyin, Bopomofo, Traditional | Type physical keys or phonetic symbols, undo a reading, or use the characters around a selection to choose a regional spelling. |
 | Romaji, Conjugation, Adjectives, Kana choices | Compare tense, negation, voiced endings, doubled consonants and alternative spellings. |
 | Proofreading, CJK review, Layout rescue, Reading lookup | Fix a clause, recover a word typed with another layout or translate a reading before committing it. |
@@ -93,6 +109,10 @@ In a source build, run `.\build\ShiftlessPlay_cases.exe --people` for both sets 
 | `{ShiftSpace}`, `{LiteralTab}`, `{Newline}` | Insert a literal space, tab or line break. Enter also adds a line break in the input and expected text boxes. |
 | `{Caret:4}`, `{Select:4:6}` | Move to offset 4 or select six units starting there. |
 | `{Paste:teh }` | Insert the sample text in one edit, bypassing conversion. This never accesses the Windows clipboard. |
+| `{Dictate:auto:looks good}`, `{Dictate:spell:M A E}` | Format and commit a fixed recognition result. Use `auto` for an unknown language, `en`, `zh` or `ja` for a coarse hint, or `spell` for spelling mode. |
+| `{Listen:1}`, `{Partial:1:looks}` | Start a simulated request and supply a partial result. Use a larger positive number for each new request. These actions never open the microphone. |
+| `{Final:1:en:looks good}`, `{Preview:Looks good.}` | Format the final result of request 1, then check the exact provisional or finished preview. `{Preview:}` checks that it is empty. |
+| `{AcceptVoice}`, `{CancelVoice}` | Insert the finished preview or discard the request. Replies to a cancelled or completed request have no effect. |
 | `{Expect:the }`, `{Expect:}` | Check the entire current document, including any spaces. The second example requires an empty document. |
 | `{At:4:0}`, `{At:4:6}` | Check the caret or selection using start and length. |
 | `{Choice:橋}`, `{Ghost: for your time}`, `{NoPanel}` | Check the active candidate, exact visible completion including its leading space, or absence of suggestions. These checks leave the text untouched. |
@@ -119,6 +139,36 @@ Try these with an empty starting document.
 The start row uses **┃** for the caret and brackets for selected text. The display uses **␣** for leading, trailing or additional spaces, **↵** for a line break, **⇥** for Tab and **∅** for empty text. Enter ordinary spaces in the expected field. The Play control animates recorded steps of the reference run. Scripted replay uses explicit `{Rank}` steps for reproducibility. Open in editor starts with background ranking off. You can turn it back on after playback.
 
 **Compare** uses a fresh session for each variation, changing the Mandarin input method, Chinese output (Simplified, Taiwan or Hong Kong), automatic edits, CJK spacing or mode one at a time. Differences from the original expectation illustrate the effect of the settings. They leave the case verdict unchanged.
+
+### Editing after dictation
+
+In a source build, press **Ctrl+2**, select **Dictation edits** and choose **Run 6 cases**. Select **Finish a report request** and press **Play**. Each `{Paste:…}` stands in for an accepted transcript. The cases exercise the keyboard side of [Shiftless Voice](../spec.md#11-shiftless-voice) without a microphone, speech model or clipboard.
+
+For the next 20 cases choose **Voice formatting**. In **A Japanese title in Taiwan**, the Mandarin spelling changes while `開発会議` stays intact. Compare **Write a complete reply**, **Send a casual reply** and **Inside an existing sentence**. Each uses the same words in a different setting. In **New case → Insert action**, choose **Fixed transcript** or **Spelled letters** to try your own. These cases run a final result directly through formatting and insertion.
+
+Choose **Voice sessions** for 15 cases that distinguish provisional text, a ready preview and an accepted edit. In **Review a partial**, check that the document stays empty until `{AcceptVoice}`. **Restart before a late result** tests a cancelled request arriving during the next one. **Complete after acceptance** exercises contextual Tab completion. Other cases use F6–F9 on the accepted text. All three groups can run with no speech pack installed.
+
+The hidden Playground self-test also delivers fixed events to the live controller, edits the actual preview and checks native undo, correction learning and blocked fields. Use the [speech benchmark](voice-bench.md) to measure recognition separately. Use public or synthetic examples for traces and exports.
+
+In v0.3.0, use **New case** to try the same examples. Start with an empty document in **Writing** with default settings. For **Finish a report request**, enter this under **Input sequence**.
+
+```text
+{Paste:The report is ready.}{Space}Please send{Rank}{Ghost: me the file}{Tab}.{Select:40:4}{Paste:updated report}{At:54:0}
+```
+
+Set **Expected full document** to `The report is ready. Please send me the updated report.` and run the case. Choose **Play** to see how the first sentence helps rank the completion after `Please send`. Tab accepts it. The second insertion replaces only `file`, leaving the caret just before the existing period.
+
+Try each of these as a separate case.
+
+| What to check | Input sequence | Expected full document |
+| --- | --- | --- |
+| Insert before an existing space | `Please send the file.{Caret:11}{Paste: me}{At:14:0}` | `Please send me the file.` |
+| Dismiss an ending and supply your own | `Thank you{Ghost: for your time}{Esc}{Paste: for the patch.}{At:24:0}` | `Thank you for the patch.` |
+| Keep a spoken acronym and expand a typed shortcut | `{Word:pr=pull request}{Paste:Open a PR.}{Expect:Open a PR.} Check the pr.` | `Open a PR. Check the pull request.` |
+| Change one word with F7 | `{Paste:Send a fast reply.}{Select:7:4}{F7}{Pick:quick}{At:12:0}` | `Send a quick reply.` |
+| Inspect F9 before accepting | `{Paste:She go to work.}{F9}{Expect:She go to work.}{Pick:She goes to work.}` | `She goes to work.` |
+
+In the LLM edition, compare **Maya arranges a pickup** and **Grace orders dinner** under [People](#people) in **Ctrl+4**. Review should offer `meet` in the pickup message while keeping `meat pies` in the dinner request. Check the time and signature too.
 
 ## Benchmarks and exports
 

@@ -1,4 +1,5 @@
 #include "settings.h"
+#include "voice.h"
 #include <windows.h>
 #include <wincrypt.h>
 #include <algorithm>
@@ -40,7 +41,9 @@ bool readFile(const Text& path,Bytes& buf) {
                           OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL,nullptr)};
     if (!f) return GetLastError()==ERROR_FILE_NOT_FOUND || GetLastError()==ERROR_PATH_NOT_FOUND;
     LARGE_INTEGER size{};
-    if (!GetFileSizeEx(f.h,&size) || size.QuadPart<1 || size.QuadPart>262144) return false;
+    // The existing vocabulary and styles plus 128 aliases and 128 correction
+    // pairs with executable scopes can exceed the earlier 256 KiB limit.
+    if (!GetFileSizeEx(f.h,&size) || size.QuadPart<1 || size.QuadPart>320*1024) return false;
     buf.resize(size_t(size.QuadPart));DWORD n=0;
     return ReadFile(f.h,buf.data(),DWORD(buf.size()),&n,nullptr) && n==buf.size();
 }
@@ -52,9 +55,65 @@ struct Blob : DATA_BLOB {
 class ProfileCodec {
     static constexpr uint32_t basic=0x3249524d, withStyles=0x3349524d, withTriggers=0x3449524d;
     static constexpr uint32_t current=MORI_WITH_LLM ? 0x3649524d : 0x3549524d;
+    static constexpr uint32_t withVoice=MORI_WITH_LLM ? 0x3849524d : 0x3749524d;
+    static void packVoice(Writer& w,const voice::Profile& p,bool personal) {
+        if (!voice::validShortcut(p.shortcut) || !voice::validPack(p.pack))
+            throw std::runtime_error("Invalid voice settings");
+        w.put(uint8_t(p.learning | p.context<<1 | p.removeFillers<<2 | p.numbers<<3 |
+                      p.insertOnRelease<<4 | p.shortcutEnabled<<5 | p.toggleShortcut<<6));
+        w.put(uint8_t(p.shortcut));
+        w.str(p.pack);
+        if (!personal) return;
+        w.put(uint16_t(p.preferences().size()));
+        for (const auto& c:p.preferences()) {
+            w.str(c.app);w.put(uint8_t(c.mode));
+            w.str(c.original);w.str(c.correction);w.put(uint8_t(c.count));
+        }
+        w.put(uint16_t(p.aliases().size()));
+        for (const auto& a:p.aliases()) {
+            w.str(a.app);w.put(uint8_t(a.mode ? unsigned(*a.mode)+1 : 0));
+            w.str(a.spoken);w.str(a.literal);
+        }
+    }
+    static bool unpackVoice(Reader& r,voice::Profile& p,bool personal) {
+        const auto flags=r.take<uint8_t>();
+        p.shortcut=r.take<uint8_t>();
+        p.pack=r.str();
+        if ((flags&128) || !voice::validShortcut(p.shortcut) || !voice::validPack(p.pack)) return false;
+        p.context=flags&2;p.removeFillers=flags&4;p.numbers=flags&8;
+        p.insertOnRelease=flags&16;p.shortcutEnabled=flags&32;p.toggleShortcut=flags&64;
+        if (personal) {
+            // Reuse the same validation used by the editor. Existing terms
+            // may predate a conflicting alias, so restore corrections first.
+            p.learning=true;
+            const auto count=r.take<uint16_t>();
+            if (count>128) return false;
+            for (size_t i=0;i<count;++i) {
+                if (!p.setApplication(r.str())) return false;
+                auto mode=Mode(r.take<uint8_t>());
+                auto original=r.str(),correction=r.str();
+                auto hits=r.take<uint8_t>();
+                if (!hits || !p.learn(original,correction,mode) || p.preferences().size()!=i+1) return false;
+                p.corrections_.back().count=hits;
+            }
+            p.resetUndo();
+            p.setApplication(L"shiftlesspad.exe");
+            const auto aliases=r.take<uint16_t>();
+            if (aliases>128) return false;
+            for (size_t i=0;i<aliases;++i) {
+                auto app=r.str();
+                auto mode=r.take<uint8_t>();
+                auto spoken=r.str(),literal=r.str();
+                if (!p.setAlias(spoken,literal,mode ? std::optional<Mode>(Mode(mode-1)) : std::nullopt,app) ||
+                    p.aliases().size()!=i+1) return false;
+            }
+        }
+        p.learning=flags&1;
+        return true;
+    }
 public:
-    static Bytes pack(const Session& s) {
-        Writer w;w.put(current);
+    static Bytes pack(const Session& s,const voice::Profile* speech) {
+        Writer w;w.put(speech ? withVoice : current);
         const auto& o=s.options_;
         w.put(uint8_t(o.traditional|o.spacing<<1|o.remember<<2|o.shared<<3|o.automatic<<4|
                       o.zhuyin<<5|o.hongKong<<6));
@@ -91,10 +150,13 @@ public:
             }
 #endif
         }
+        if (speech) packVoice(w,*speech,o.remember);
         return std::move(w.bytes);
     }
-    static bool unpack(Session& out,Reader r,Mode mode) {
+    static bool unpack(Session& out,Reader r,Mode mode,std::shared_ptr<const voice::Profile>& speech) {
         auto version=r.take<uint32_t>();
+        const bool voiceProfile=version==withVoice;
+        if (voiceProfile) version=current;
         const bool extended=MORI_WITH_LLM && (version==withStyles || version==withTriggers || version==current);
         if (!extended && version!=basic && version!=current) return false;
         auto flags=r.take<uint8_t>();
@@ -165,6 +227,11 @@ public:
             }
 #endif
         }
+        if (voiceProfile) {
+            auto p=std::make_shared<voice::Profile>();
+            if (!unpackVoice(r,*p,flags&4) || !r.rest.empty()) return false;
+            speech=std::move(p);
+        }
         if (!r.rest.empty()) return false;
         temp.revision_=out.revision_+1;
         out=std::move(temp);return true;
@@ -189,28 +256,41 @@ Text settingsPath(const wchar_t* name) {
     }
     return path;
 }
-void Settings::load(Session& s,Mode mode) noexcept {
-    ready_=false;snapshot_.clear();file_.clear();
+void Settings::load(Session& s,Mode mode,voice::Profile* speech) noexcept {
+    ready_=false;snapshot_.clear();file_.clear();savedVoice_.reset();
     s.reset();s.configure({mode});
     savedRevision_=s.learningRevision();
-    if (mode==Mode::incognito || mode==Mode::literal) return;
     try {
+        if (speech) *speech={};
+        if (mode==Mode::incognito || mode==Mode::literal) return;
         file_=settingsPath(profileName);
         if (file_.empty() || !readFile(file_,snapshot_)) return;
         if (snapshot_.empty()) {ready_=true;return;}
         DATA_BLOB input{DWORD(snapshot_.size()),snapshot_.data()};Blob clear;
         if (!CryptUnprotectData(&input,nullptr,nullptr,nullptr,nullptr,CRYPTPROTECT_UI_FORBIDDEN,&clear)) return;
-        ready_=ProfileCodec::unpack(s,Reader{{clear.pbData,clear.cbData}},mode);
+        ready_=ProfileCodec::unpack(s,Reader{{clear.pbData,clear.cbData}},mode,savedVoice_);
+        if (ready_ && savedVoice_ && speech) *speech=*savedVoice_;
         savedRevision_=s.learningRevision();
     } catch (...) {ready_=false;}
 }
-bool Settings::save(const Session& s,bool explicitChange) noexcept {
+bool Settings::save(const Session& s,bool explicitChange,const voice::Profile* speech) noexcept {
     const auto& o=s.options();
     if (o.mode==Mode::incognito || o.mode==Mode::literal || (!explicitChange && !o.remember)) return true;
     if (!ready_) return false;
-    // Closing an idle host should not invalidate another host's snapshot.
-    if (!explicitChange && savedRevision_==s.learningRevision()) return true;
     try {
+        // Hosts without a speech UI preserve the most recent loaded settings.
+        // The host application's identity and its undo stack are never saved.
+        if (!explicitChange && savedRevision_==s.learningRevision() &&
+            (!speech || (savedVoice_ ? speech->sameSettings(*savedVoice_) : speech->sameSettings({})))) return true;
+        std::shared_ptr<const voice::Profile> next=savedVoice_;
+        if (speech || (next && !o.remember)) {
+            auto p=std::make_shared<voice::Profile>(speech ? *speech : *next);
+            if (!o.remember) {p->clearCorrections();p->clearAliases();}
+            p->resetUndo();
+            p->setApplication(L"shiftlesspad.exe");
+            if (p->sameSettings({})) next.reset();
+            else next=std::move(p);
+        }
         auto dir=file_.substr(0,file_.find_last_of(L'\\'));
         if (!CreateDirectoryW(dir.c_str(),nullptr) && GetLastError()!=ERROR_ALREADY_EXISTS) return false;
         // Never overwrite changes made by another running editor.
@@ -218,7 +298,7 @@ bool Settings::save(const Session& s,bool explicitChange) noexcept {
                                OPEN_ALWAYS,FILE_FLAG_DELETE_ON_CLOSE,nullptr)};
         Bytes latest;
         if (!lock || !readFile(file_,latest) || latest!=snapshot_) return false;
-        auto clear=ProfileCodec::pack(s);
+        auto clear=ProfileCodec::pack(s,next.get());
         DATA_BLOB in{DWORD(clear.size()),clear.data()};Blob encrypted;
         BOOL ok=CryptProtectData(&in,L"Shiftless",nullptr,nullptr,nullptr,CRYPTPROTECT_UI_FORBIDDEN,&encrypted);
         SecureZeroMemory(clear.data(),clear.size());
@@ -233,6 +313,7 @@ bool Settings::save(const Session& s,bool explicitChange) noexcept {
         }
         if (!MoveFileExW(tmp.c_str(),file_.c_str(),MOVEFILE_REPLACE_EXISTING|MOVEFILE_WRITE_THROUGH)) return false;
         snapshot_.assign(encrypted.pbData,encrypted.pbData+encrypted.cbData);
+        savedVoice_=std::move(next);
         savedRevision_=s.learningRevision();
         return true;
     } catch (...) {return false;}

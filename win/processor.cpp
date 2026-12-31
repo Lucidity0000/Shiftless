@@ -4,6 +4,8 @@
 #include "ranker.h"
 #include "settings.h"
 #include "app_profile.h"
+#include "tsf_voice.h"
+#include "writing.h"
 #if MORI_WITH_LLM
 #include "assist.h"
 #include "desk.h"
@@ -31,6 +33,19 @@ bool nativeEdit(HWND hwnd) {
     wchar_t klass[64]{};
     if (!GetClassNameW(hwnd,klass,64)) return false;
     return !_wcsicmp(klass,L"Edit") || !_wcsnicmp(klass,L"RichEdit",8);
+}
+bool voiceField(HWND hwnd) {
+    if (!hwnd || !IsWindowEnabled(hwnd)) return false;
+    if (!nativeEdit(hwnd)) return true;
+    if (GetWindowLongPtrW(hwnd,GWL_STYLE)&(ES_PASSWORD|ES_READONLY) ||
+        SendMessageW(hwnd,EM_GETPASSWORDCHAR,0,0)) return false;
+    wchar_t name[64]{};
+    if (!GetClassNameW(hwnd,name,64)) return false;
+    if (_wcsnicmp(name,L"RichEdit",8)) return true;
+    CHARFORMAT2W fmt{};
+    fmt.cbSize=sizeof(fmt);
+    SendMessageW(hwnd,EM_GETCHARFORMAT,SCF_SELECTION,LPARAM(&fmt));
+    return (fmt.dwMask&CFM_PROTECTED) && !(fmt.dwEffects&CFE_PROTECTED);
 }
 bool allowedField(ITfContext* ctx,TfEditCookie cookie,ITfRange* range,HWND hwnd) {
     const bool standard=nativeEdit(hwnd);
@@ -93,11 +108,12 @@ struct Frame {
     WindowText text;
     bool tooLong=false,missingAnchor=false;
     bool read(ITfContext* ctx,TfEditCookie cookie,Read kind=Read::ordinary,
-              const Extent* verifyScope=nullptr) {
+              const Extent* verifyScope=nullptr,HWND expectedOwner=nullptr) {
         DWORD pid=0;
         if (FAILED(ctx->GetActiveView(view.put())) || !view ||
             FAILED(view->GetWnd(&owner)) || !owner || !GetWindowThreadProcessId(owner,&pid) ||
-            pid!=GetCurrentProcessId() || !IsWindowEnabled(owner)) return false;
+            pid!=GetCurrentProcessId() || !IsWindowEnabled(owner) ||
+            (expectedOwner && owner!=expectedOwner)) return false;
         TF_SELECTION sel{};
         ULONG count=0;
         if (FAILED(ctx->GetSelection(cookie,TF_DEFAULT_SELECTION,1,&sel,&count)) || count!=1 || !sel.range) return false;
@@ -255,6 +271,11 @@ class Processor final : public ITfTextInputProcessorEx,public ITfKeyEventSink,
     int ticks_=0;
     bool active_=false,foreground_=false,show_=false;
     uint64_t submitted_=0,dismissed_=0;
+    voice::Profile voiceProfile_;
+    std::shared_ptr<VoiceWindow> speech_;
+    struct LearnedEdit {uint64_t before,after;};
+    std::vector<LearnedEdit> learnedVoice_;
+    bool pollingVoice_=false;
 
 #if MORI_WITH_LLM
     Assistance savedAssistance_{};
@@ -271,7 +292,8 @@ class Processor final : public ITfTextInputProcessorEx,public ITfKeyEventSink,
     uint64_t ticket_=0;
 #endif
     enum class Purpose { test, key, testToggle, toggle, testPause, pause, rank, proof,
-                         testDesk, capture, expand, apply, validate };
+                         testDesk, capture, expand, apply, validate,
+                         voiceTest, voiceBegin, voiceCheck, voiceWrite };
     class Task final : public ITfEditSession, public Counted {
         Processor& processor_;
         ITfContext* context_;
@@ -280,6 +302,8 @@ class Processor final : public ITfTextInputProcessorEx,public ITfKeyEventSink,
     public:
         bool handled=false;
         std::optional<Ranking> result;
+        std::shared_ptr<VoiceWindow> voice;
+        RECT caret{};
 #if MORI_WITH_LLM
         std::unique_ptr<Passage> captured;
         const Edit* edit=nullptr; // borrowed only in a synchronous Apply session
@@ -298,6 +322,8 @@ class Processor final : public ITfTextInputProcessorEx,public ITfKeyEventSink,
         HRESULT STDMETHODCALLTYPE DoEditSession(TfEditCookie cookie) override {
             try {
                 if (purpose_==Purpose::rank) processor_.refreshRanking(context_,cookie,*result);
+                else if (purpose_>=Purpose::voiceTest)
+                    handled=processor_.voiceSession(context_,cookie,purpose_,voice,caret);
 #if MORI_WITH_LLM
                 else if (purpose_==Purpose::proof) processor_.refreshReview(context_,cookie);
                 else if (purpose_==Purpose::capture || purpose_==Purpose::testDesk) {
@@ -430,12 +456,13 @@ class Processor final : public ITfTextInputProcessorEx,public ITfKeyEventSink,
     // briefly after a submission, then TSF supplies a fresh read lock. A
     // destroyed window leaves no callback pointing into an unloaded DLL.
     static LRESULT CALLBACK message(HWND hwnd,UINT msg,WPARAM w,LPARAM l) {
-        if (msg==WM_TIMER && (w==1 || w==2)) {
+        if (msg==WM_TIMER && (w==1 || w==2 || w==3)) {
             auto* self=reinterpret_cast<Processor*>(GetWindowLongPtrW(hwnd,GWLP_USERDATA));
             if (self) {
                 self->AddRef();
                 try {
                     if (w==1) self->poll();
+                    else if (w==3) self->pollVoice();
 #if MORI_WITH_LLM
                     else self->monitorDesk();
 #endif
@@ -540,6 +567,7 @@ class Processor final : public ITfTextInputProcessorEx,public ITfKeyEventSink,
         if (ranker_) ranker_->clear();
     }
     void clear() {
+        cancelVoice();
         closeDesk();
         stopSuggestions();
 #if MORI_WITH_LLM
@@ -684,6 +712,8 @@ class Processor final : public ITfTextInputProcessorEx,public ITfKeyEventSink,
 #endif
     void attach(ITfContext* next) {
         if (current_.get()==next) return;
+        learnedVoice_.clear();
+        voiceProfile_.resetUndo();
         Ptr<ITfSource> source;
         if (editCookie_!=TF_INVALID_COOKIE && source.query(current_.get()))
             source->UnadviseSink(editCookie_);
@@ -695,10 +725,227 @@ class Processor final : public ITfTextInputProcessorEx,public ITfKeyEventSink,
     }
     void focus(ITfDocumentMgr* doc) {
         // The modeless window's own controls must never become input sources.
-        if (deskFocused()) return;
+        if (deskFocused() || voiceFocused()) return;
         Ptr<ITfContext> top;
         if (doc) doc->GetTop(top.put());
         attach(top.get());
+    }
+
+    bool voiceFocused() const {
+        return speech_ && (speech_->transition || (speech_->review && speech_->owns(GetFocus())));
+    }
+    void cancelVoice() {
+        if (!speech_) return;
+        if (notify_) KillTimer(notify_,3);
+        auto old=std::move(speech_);
+        old->cancel=true;
+        old->close();
+        if (!speech_) hide();
+    }
+    bool voiceSession(ITfContext* ctx,TfEditCookie ec,Purpose purpose,
+                      std::shared_ptr<VoiceWindow>& request,RECT& caret) {
+        const auto mode=session_.options().mode;
+        const bool opening=purpose==Purpose::voiceTest || purpose==Purpose::voiceBegin;
+        if (!active_ || !foreground_ || current_.get()!=ctx || !uiMgr_ ||
+            editCookie_==TF_INVALID_COOKIE || !voiceProfile_.shortcutEnabled ||
+            mode==Mode::literal || mode==Mode::incognito || preedit_ || session_.panel().expanded ||
+            !eligible(manager_.get(),ctx) || !compositionMatches(ctx,nullptr)) return false;
+        if (!opening && (!request || request!=speech_ || request->cancel || !show_)) return false;
+        // Prove the view and the UI focus before requesting surrounding
+        // text. Recurring validation needs only scopes and ACP extents.
+        Ptr<ITfContextView> view;
+        HWND owner{};
+        if (FAILED(ctx->GetActiveView(view.put())) || !view || FAILED(view->GetWnd(&owner)) || !owner ||
+            (!opening && (request!=speech_ || request->owner!=owner))) return false;
+        const bool editing=!opening && request->review && purpose==Purpose::voiceCheck;
+        HWND field=GetFocus();
+#ifdef SHIFTLESS_VOICE_FIXTURE
+        field=owner;
+#else
+        const auto root=GetAncestor(owner,GA_ROOT);
+        if (!IsWindowVisible(owner) || IsIconic(root) || !field ||
+            (editing ? (!request->owns(field) || GetForegroundWindow()!=request->window)
+                     : (GetAncestor(field,GA_ROOT)!=root || GetForegroundWindow()!=root))) return false;
+#endif
+        if (!editing) {
+            if (!opening && field!=request->field) return false;
+            Ptr<ITfDocumentMgr> doc;
+            Ptr<ITfContext> top;
+            if (FAILED(manager_->GetFocus(doc.put())) || !doc || FAILED(doc->GetTop(top.put())) ||
+                top.get()!=ctx || current_.get()!=ctx) return false;
+        }
+        if (!voiceField(owner) || (!opening && !voiceField(request->field)) ||
+            (opening && owner!=field && !voiceField(field)) || current_.get()!=ctx ||
+            !foreground_ || (!opening && request!=speech_)) return false;
+        Frame frame;
+        if (purpose==Purpose::voiceCheck) {
+            const Extent extent(request->target);
+            return frame.read(ctx,ec,Read::ordinary,&extent,owner) && request==speech_ &&
+                   !request->cancel && active_ && foreground_ && current_.get()==ctx;
+        }
+        if (!frame.read(ctx,ec,Read::ordinary,nullptr,owner) || !frame.text.position ||
+            current_.get()!=ctx || !foreground_ ||
+            (!frame.text.left.empty() && IS_HIGH_SURROGATE(frame.text.left.back())) ||
+            (!frame.text.right.empty() && IS_LOW_SURROGATE(frame.text.right.front()))) return false;
+#ifndef SHIFTLESS_VOICE_FIXTURE
+        if (field!=GetFocus() || GetForegroundWindow()!=root) return false;
+#endif
+        if (opening) {
+            BOOL clipped=FALSE;
+            if (speech_ || FAILED(frame.view->GetTextExt(ec,frame.selection.get(),&caret,&clipped)) || clipped)
+                return false;
+            if (purpose==Purpose::voiceTest) return true;
+            request=std::make_shared<VoiceWindow>();
+            request->owner=frame.owner;
+            request->field=field;
+            request->target=std::move(frame.text);
+            return true;
+        }
+        const auto& old=request->target;
+        const auto& now=frame.text;
+        if (request!=speech_ || request->cancel || request->owner!=frame.owner ||
+            (!editing && request->field!=field) || old.position!=now.position ||
+            old.left!=now.left || old.selected!=now.selected || old.right!=now.right) return false;
+        const auto value=request->value();
+        if (request!=speech_ || !request->accept || request->approved!=value || request->composing || request->cancel ||
+            value.find_first_not_of(L" 　")==View::npos ||
+            !WideCharToMultiByte(CP_UTF8,WC_ERR_INVALID_CHARS,value.data(),int(value.size()),nullptr,0,nullptr,nullptr) ||
+            std::any_of(value.begin(),value.end(),[](wchar_t ch){return ch<32 || (ch>=0x7f && ch<=0x9f) ||
+                (ch>=0x2028 && ch<=0x202e) || (ch>=0x2066 && ch<=0x2069) || ch>=0xfffc;}) ||
+            !voice::permitted()) return false;
+        // Consume the capability before SetText can synchronously notify
+        // our sink. Restore no new document if the host rejects the write.
+        speech_.reset();
+        KillTimer(notify_,3);
+        session_.blur();
+        const bool written=frame.apply(ctx,ec,Edit::replace(0,value));
+        if (written && voiceProfile_.learning && session_.options().learning() &&
+            request->formatted!=value && current_.get()==ctx) {
+            // Learn only after confirming the accepted text and caret. Keep
+            // bounded fingerprints to recognize a return to the prior state.
+            Frame actual;
+            const auto left=old.left+value;
+            const Context after{left,{},old.right,{},old.position+value.size()};
+            if (eligible(manager_.get(),ctx) && actual.read(ctx,ec) &&
+                actual.text.view().stamp()==after.bounded().stamp() &&
+                voiceProfile_.learnEdit(request->formatted,value,mode)) {
+                if (learnedVoice_.size()>=32) learnedVoice_.erase(learnedVoice_.begin());
+                learnedVoice_.push_back({old.view().stamp(),after.bounded().stamp()});
+            }
+        }
+        return written;
+    }
+    bool requestVoice(Purpose purpose,std::shared_ptr<VoiceWindow>& window,RECT& caret) {
+        if (!current_ || !foreground_ || !active_) return false;
+        auto* task=new(std::nothrow) Task(*this,current_.get(),{},purpose);
+        if (!task) return false;
+        task->voice=window;
+        HRESULT result=E_FAIL;
+        const auto hr=current_->RequestEditSession(id_,task,TF_ES_SYNC|
+            (purpose==Purpose::voiceWrite ? TF_ES_READWRITE : TF_ES_READ),&result);
+        const bool ok=SUCCEEDED(hr) && SUCCEEDED(result) && task->handled;
+        if (ok) {window=task->voice;caret=task->caret;}
+        task->voice.reset();
+        task->Release();
+        return ok;
+    }
+    bool voiceKeys(ITfContext* ctx,WPARAM vk,LPARAM scan,bool test,BOOL& eaten) {
+        const bool trigger=vk==voiceProfile_.shortcut && controlShift();
+        if (speech_) {
+            if (vk==VK_ESCAPE || trigger || (speech_->review && vk==VK_RETURN)) {
+                eaten=TRUE;
+                if (!test && !(scan&(1L<<30))) {
+                    if (vk==VK_ESCAPE) cancelVoice();
+                    else if (vk==VK_RETURN) speech_->approve();
+                    else if (voiceProfile_.toggleShortcut) speech_->stop();
+                }
+                return true;
+            }
+            // An ordinary host edit invalidates via OnEndEdit, even for
+            // unclaimed keys for which TSF never issues OnKeyDown.
+            if (!test && vk!=VK_CONTROL && vk!=VK_SHIFT) cancelVoice();
+            return true;
+        }
+        if (!trigger || (scan&(1L<<30))) return false;
+        RECT caret{};
+        std::shared_ptr<VoiceWindow> request;
+        if (!requestVoice(test ? Purpose::voiceTest : Purpose::voiceBegin,request,caret)) return true;
+        if (test) {eaten=TRUE;return true;}
+        clear();
+        if (!request || !active_ || !foreground_ || ctx!=current_.get() || !beginUI() ||
+            !ensureWindow() || !SetTimer(notify_,3,45,nullptr)) {hide();return true;}
+        speech_=request;
+        if (!request->open(caret,voiceProfile_.toggleShortcut) || request!=speech_ ||
+            !requestVoice(Purpose::voiceCheck,request,caret) || request!=speech_) {
+            if (request==speech_) cancelVoice();
+            return true;
+        }
+        if (!request->client.start(module,voiceProfile_.pack))
+            request->fail(voice::permitted() ? L"Check the local voice pack beside Shiftless.dll." :
+                                               L"Check Windows microphone privacy settings.");
+        eaten=TRUE;
+        return true;
+    }
+    void pollVoice() {
+        if (!speech_ || pollingVoice_) return;
+        pollingVoice_=true;
+        struct Reset {bool& b;~Reset(){b=false;}} reset{pollingVoice_};
+        auto request=speech_;
+        RECT unused{};
+        if (!IsWindow(request->window) || request->cancel ||
+            !requestVoice(Purpose::voiceCheck,request,unused) || request!=speech_) {
+            if (request==speech_) cancelVoice();
+            return;
+        }
+        if (request->failedUntil) {
+            if (GetTickCount64()>=request->failedUntil) cancelVoice();
+            return;
+        }
+        if (!voice::permitted()) {cancelVoice();return;}
+        if (!request->review) {
+            auto event=request->client.poll();
+            if (!event) return;
+            if (event->kind==voice::Kind::error) {request->fail(event->text.c_str());return;}
+            if (event->kind==voice::Kind::partial) {request->partial(event->text);return;}
+            auto ctx=request->target.view();
+            const auto& options=session_.options();
+            request->raw=std::move(event->text);
+            request->formatted=voice::format(request->raw,event->language,ctx,options,session_.vocabulary(),&voiceProfile_);
+            if (request->formatted.empty()) {request->fail(L"No usable transcript.");return;}
+            request->hints=voice::remapHints(request->raw,request->formatted,event->hints);
+            if (voiceProfile_.insertOnRelease && request->stopped && !voiceProfile_.toggleShortcut &&
+                ctx.selected.empty() && options.mode!=Mode::code && event->hints.empty() &&
+                request->formatted.find_first_of(L"0123456789_/@\\:=#")==View::npos &&
+                !technical(ctx) && !technical({request->formatted,{},{}}) &&
+                voice::ambiguities(request->formatted,ctx,options.mode,&voiceProfile_).empty()) {
+                SetDlgItemTextW(request->window,8102,request->formatted.c_str());
+                request->approve();
+            } else {request->showPreview();return;}
+        }
+        if (request->choose) {request->choices(voiceProfile_,session_.options().mode);return;}
+        if (!request->accept || request->composing) return;
+        if (request->review) {
+            const auto draft=request->value();
+            if (request->approved!=draft) {request->accept=false;return;}
+            if (draft.find_first_not_of(L" 　")==View::npos || draft.find_first_of(L"\r\n\t")!=View::npos) {
+                request->invalidText();return;
+            }
+        }
+        request->transition=true;
+#ifndef SHIFTLESS_VOICE_FIXTURE
+        if (request->review) {
+            SetActiveWindow(GetAncestor(request->field,GA_ROOT));
+            SetFocus(request->field);
+        }
+#endif
+        // TSF must have synchronously restored the original document. Never
+        // redirect the write to whichever document currently has focus.
+        if (request==speech_) requestVoice(Purpose::voiceWrite,request,unused);
+        if (speech_==request) cancelVoice();
+        else {
+            request->close();
+            if (!tip_ && !speech_) hide();
+        }
     }
     bool present(Frame& frame,TfEditCookie cookie,const Panel& menu) {
         bool marker=false;
@@ -865,6 +1112,11 @@ class Processor final : public ITfTextInputProcessorEx,public ITfKeyEventSink,
         *eaten=FALSE;
         if (!active_ || !foreground_ || !ctx || ctx!=current_.get()) return S_OK;
         if (deskFocused()) return S_OK;
+        if (voiceProfile_.shortcutEnabled && !voiceFocused()) {
+            try {
+                if (voiceKeys(ctx,vk,scan,test,*eaten)) return S_OK;
+            } catch (...) {clear();return S_OK;}
+        } else if (speech_) return S_OK;
         const bool toggle=vk==VK_F12 && controlShift();
         if (!toggle && session_.options().mode==Mode::literal) return S_OK;
         std::optional<Event> event;
@@ -985,7 +1237,15 @@ public:
             if (mode==Mode::literal) return S_OK;
             if (!lex_.ready()) lex_=embedded(module);
             if (!lex_.ready()) return S_OK;
-            settings_.load(session_,mode);
+            voiceProfile_={};
+            settings_.load(session_,mode,mode==Mode::incognito ? nullptr : &voiceProfile_);
+            if (voiceProfile_.shortcutEnabled) {
+                wchar_t path[1024]{};
+                auto length=GetModuleFileNameW(nullptr,path,DWORD(std::size(path)));
+                const View exe(path,length<std::size(path) ? length : 0);
+                if (exe.empty() || !voiceProfile_.setApplication(exe.substr(exe.find_last_of(L'\\')+1)) ||
+                    !voice::validShortcut(voiceProfile_.shortcut)) voiceProfile_.shortcutEnabled=false;
+            }
             normalOptions_=session_.options();
 #if MORI_WITH_LLM
             savedAssistance_=normalOptions_.assist;
@@ -1027,14 +1287,15 @@ public:
             normalOptions_.assist=savedAssistance_;
 #endif
             session_.configure(normalOptions_);
-            settings_.save(session_);
+            settings_.save(session_,false,&voiceProfile_);
         }
         session_.reset();
+        voiceProfile_={};
         uiMgr_.reset();manager_.reset();id_=0;
         return S_OK;
     }
     HRESULT STDMETHODCALLTYPE OnSetFocus(BOOL on) override {
-        if (!on && deskFocused()) return S_OK;
+        if (!on && (deskFocused() || voiceFocused())) return S_OK;
         foreground_=on!=FALSE;
         if (!foreground_) {detachPreedit();clear();}
         return S_OK;
@@ -1045,12 +1306,16 @@ public:
     HRESULT STDMETHODCALLTYPE OnKeyDown(ITfContext* c,WPARAM w,LPARAM l,BOOL* e) override {
         return dispatch(c,w,l,e,false);
     }
-    HRESULT STDMETHODCALLTYPE OnTestKeyUp(ITfContext*,WPARAM,LPARAM,BOOL* eaten) override {
+    HRESULT STDMETHODCALLTYPE OnTestKeyUp(ITfContext* ctx,WPARAM vk,LPARAM,BOOL* eaten) override {
         if (!eaten) return E_POINTER;
-        *eaten=FALSE;return S_OK;
+        *eaten=ctx && ctx==current_.get() && speech_ && !voiceProfile_.toggleShortcut &&
+            vk==voiceProfile_.shortcut && !speech_->review;
+        return S_OK;
     }
     HRESULT STDMETHODCALLTYPE OnKeyUp(ITfContext* c,WPARAM w,LPARAM l,BOOL* e) override {
-        return OnTestKeyUp(c,w,l,e);
+        auto hr=OnTestKeyUp(c,w,l,e);
+        if (SUCCEEDED(hr) && *e) speech_->stop();
+        return hr;
     }
     HRESULT STDMETHODCALLTYPE OnPreservedKey(ITfContext*,REFGUID,BOOL* e) override {
         return OnTestKeyUp(nullptr,0,0,e);
@@ -1075,6 +1340,23 @@ public:
         if (!active_ || !foreground_ || ctx!=current_.get() ||
             session_.options().mode==Mode::literal) return S_OK;
         try {
+            if (speech_) {
+                // Even a change followed by an immediate undo invalidates
+                // an outstanding speech request, including outside its window.
+                BOOL moved=TRUE;
+                Ptr<IEnumTfRanges> changes;
+                Ptr<ITfRange> range;
+                ULONG count=0;
+                const GUID* watched[]={&inputScope};
+                auto request=speech_;
+                RECT unused{};
+                if (record && SUCCEEDED(record->GetSelectionStatus(&moved)) && !moved &&
+                    SUCCEEDED(record->GetTextAndPropertyUpdates(TF_GTP_INCL_TEXT,watched,1,changes.put())) &&
+                    changes && changes->Next(1,range.put(),&count)==S_FALSE &&
+                    voiceSession(ctx,ec,Purpose::voiceCheck,request,unused)) return S_OK;
+                if (request==speech_) cancelVoice();
+                return S_OK;
+            }
 #if MORI_WITH_LLM
             if (passage_) {
                 // Invalidate on edits even outside the displayed span and
@@ -1096,6 +1378,13 @@ public:
                 detachPreedit(true);clear();return S_OK;
             }
             const auto context=f.text.view();
+            if (!learnedVoice_.empty()) {
+                const auto& last=learnedVoice_.back();
+                if (last.before!=last.after && context.stamp()==last.before) {
+                    voiceProfile_.undo();
+                    learnedVoice_.pop_back();
+                }
+            }
 #if MORI_WITH_LLM
             if (externalEditPending_ && session_.panel().stamp!=context.bounded().stamp()) {
                 externalEditPending_=false;
@@ -1136,13 +1425,14 @@ public:
     }
     HRESULT STDMETHODCALLTYPE Show(BOOL show) override {
         show_=show!=FALSE;
-        if (!show_) closeDesk();
+        if (!show_) {cancelVoice();closeDesk();}
         if (tip_) ShowWindow(tip_,show_ ? SW_SHOWNOACTIVATE : SW_HIDE);
         return S_OK;
     }
     HRESULT STDMETHODCALLTYPE IsShown(BOOL* show) override {
         if (!show) return E_POINTER;
-        *show=(tip_ && IsWindowVisible(tip_)) || deskVisible();return S_OK;
+        *show=(tip_ && IsWindowVisible(tip_)) || deskVisible() ||
+            (speech_ && IsWindowVisible(speech_->window));return S_OK;
     }
 };
 HRESULT makeProcessor(REFIID iid,void** out) {

@@ -3,6 +3,7 @@
 #include "cases.h"
 #include "metrics.h"
 #include "draw.h"
+#include "pad_voice.h"
 #if MORI_WITH_LLM
 #include "desk.h"
 #include "trials.h"
@@ -46,12 +47,15 @@ enum Command {
 #if MORI_WITH_LLM
     AssistanceSettings,Continuation,RunTrial,RunTrials,RunPeople,TrialDelay,TrialBackend,SaveTrials,TrialDetails,TrialId=400,
 #endif
+    VoiceStart=41,VoiceStop,VoiceDiscard,VoiceInsert,VoiceChoices,VoiceSpell,VoiceSetup,
     Nav=50,EnvironmentId=60,Option=80,ChineseOutput=Option+1,ZhuyinInput=Option+4,SampleId=90,Tool=100,Inspector=110,ChoiceId=120,
     GroupId=200,MetricId=300,CaseId=1000
 };
 struct Target {int id; Box box;};
 struct Activity {Text action; double us;};
 struct State {
+    win::PadVoice speech;
+    bool voiceReady=false,previewComposing=false;
     std::unique_ptr<Live> host;
     bool semantic=true;
     Mode resume=Mode::writing;
@@ -100,7 +104,7 @@ class App {
     Fonts fonts;
     int w=0,h=0,side=0,gap=0,pad=0,rx=0,mx=0,mw=0,iy=0,editorBottom=0,split=0;
     int rowHeight=0,listRows=0,sideRows=0;
-    bool initialized=false, testing=false;
+    bool initialized=false, testing=false, voiceEnter=false;
     Page page=Editor;
     int room=Multilingual,inspect=0,highlight=0,pressed=0,focusItem=0;
     struct DisplayedPanel {
@@ -135,6 +139,16 @@ class App {
     int polls=0;
     Box editorRect{},searchRect{};
     Live& live(){return *states[room].host;}
+    win::PadVoice& speech(){return states[room].speech;}
+    bool voiceAllowed();
+    void initVoice(int);
+    void resetVoice(int);
+    void voiceLayout();
+    void voiceCommand(int,bool hold=false);
+    bool voiceKey(const MSG&);
+    void voiceTick();
+    void drawVoice(Canvas&,int);
+    static LRESULT CALLBACK voiceProc(HWND,UINT,WPARAM,LPARAM,UINT_PTR,DWORD_PTR);
     void draw(Canvas&);
     void drawEditor(Canvas&);
     void detail(Canvas&);

@@ -1,10 +1,10 @@
 # Performance and verification
 
-The measurements below predate the rename from Mori to Shiftless. The commands use the current executable names.
+The older timing measurements predate the rename from Mori to Shiftless. The commands use the current executable names.
 
 ## Playground scenario coverage
 
-Both editions passed all **2,724 scenarios** across **58 groups**. The first 2,680 report IDs are unchanged. Two of the original guided demonstrations repeat shared typing fixtures, leaving 2,722 distinct combinations of starting document, actions, settings and field policy. The [catalog test](../tests/play_cases.cpp) compares parsed actions and ignores read-only checkpoints, so adding an assertion or spelling a space as `{Space}` cannot inflate the count.
+Both editions passed all **2,765 scenarios** across **61 groups**. The first 2,750 report IDs are unchanged, including all 2,730 pre-Voice cases. Two of the original guided demonstrations repeat shared typing fixtures, leaving 2,763 distinct combinations of starting document, actions, settings and field policy. The [catalog test](../tests/play_cases.cpp) compares parsed actions and ignores read-only checkpoints, so adding an assertion or spelling a space as `{Space}` cannot inflate the count.
 
 | New cases | Coverage |
 | ---: | --- |
@@ -13,8 +13,11 @@ Both editions passed all **2,724 scenarios** across **58 groups**. The first 2,6
 | [626](../playground/writing_cases.h) | Corrections, proofreading, layout recovery, synonyms and multilingual lookup |
 | [529](../playground/interaction_cases.h) | Completions, menu navigation, vocabulary, field policies, technical text, modes and UTF-16 limits |
 | [44](../playground/editing_cases.h) | Editing earlier text, changing context, pasting, moving between lines, checking suggestions and tracking the caret through edits |
+| [6](playground.md#editing-after-dictation) | Fixed English transcripts with keyboard completion, selection replacement, spacing, shortcuts, synonyms and review |
+| [20](../playground/editing_cases.h) | Fixed multilingual results through voice formatting, script choice, mode, context, spelling, vocabulary and further edits |
+| [15](playground.md#editing-after-dictation) | Voice sessions with partial results, preview edits, cancellation, stale and duplicate results and keyboard handoff |
 
-The [native RichEdit test](../tests/play_live.cpp) replayed **21,922 steps** in each edition. In ordinary fields it compares the document, caret, selection and suggestion preview after each action against the reference trace. In 85 restricted or passthrough scenarios it checks for attempted reads and visible suggestions while typing. Only the test host reads the final synthetic document. Additional checks cover malformed offsets, surrogate pairs, unavailable choices, repeated ranking and failed checkpoints that leave the expected text intact.
+The [native RichEdit test](../tests/play_live.cpp) replayed **22,221 steps** in each edition. In ordinary fields it compares the document, caret, selection and suggestion preview after each action against the reference trace. In 85 restricted or passthrough scenarios it checks for attempted reads and visible suggestions while typing. Only the test host reads the final synthetic document. Additional checks cover malformed offsets, surrogate pairs, unavailable choices, repeated ranking and failed checkpoints that leave the expected text intact.
 
 Two multiline scenarios exercise a RichEdit detail. In **Keep a paragraph break**, a single space typed over a selected paragraph mark leaves the mark in place. In **Join two lines**, Backspace first removes the selected mark and a literal space takes its place.
 
@@ -29,6 +32,98 @@ These five exploratory checks exposed errors in the earlier preview. Both editio
 | Empty | `ni shi laoshi ma?` | `你是老师吗？` | `你是老师ma?` |
 | `請開[台]燈` with Taiwan output | `{F6}{Enter}` | `請開檯燈` | `請開臺燈` |
 | `[China]` with Taiwan output | `{F8}{Pick:中國}` | `中國` | The list offers `中国` and the requested choice is unavailable. |
+
+## Shiftless Voice
+
+The Windows x64 development builds passed **20 Classic and 24 LLM CTest targets** with the optional packs installed and no skips. The [audio integration test](../tests/voice_inference.mjs) uses paced English speech and batch Mandarin, Japanese and joined English–Mandarin recordings. It checks each result in an editable hidden Pad preview, including selection replacement, duplicate acceptance and native undo. It skips when the pack or fixture is absent.
+
+Separate tests cover the anonymous transport, [282 preview checks](../tests/voice.cpp), [112 simulated WinMM checks](../tests/voice_capture.cpp), silence, malformed audio, cancellation, revocation, stale results, restricted fields and scoring. The [hidden TSF host](../tests/tsf.cpp) uses a fixture helper for partials, focus loss, policy enforcement, a single edit and the caret. The LLM suite exercises a local reply to Jo with a fixed spoken intent. No automated test opens a microphone. A format query accepted 16 kHz mono PCM on the default mapper and three reported inputs. This does not establish live capture or permission.
+
+### First-pass recognition
+
+We ran the [seven Q8_0 packs](voice-models.md) with transcribe.cpp, Silero VAD and automatic language choice on Windows build 26300, AMD Ryzen 9 8940HX, UCRT64 GCC 14.2 Release, up to eight inference threads. Each clip started a fresh CPU helper with the OS cache enabled. These are exploratory single passes. Other builds, transfers or model tests overlapped some runs. See [replay instructions and scoring](voice-bench.md).
+
+The six public FLEURS recordings contain 19 English words in one clip, 47 Mandarin characters across two and 182 Japanese characters across three. Joining three pairs in memory adds 174 mixed units. The nine requests cover 144.32 s including reused speech. Error rates are percentages before Pad formatting. Lower is better. The last two columns count exact marked terms retained in the original language.
+
+| CPU model | English WER | Mandarin CER | Japanese CER | Joined MER | Mandarin technical terms | Japanese names |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Cohere Transcribe 2 Nano | 5.26 | 8.51 | 2.20 | 3.45 | 0/3 | 3/3 |
+| Cohere Transcribe 2 | 5.26 | 6.38 | 2.20 | 5.17 | 1/3 | 3/3 |
+| Qwen3-ASR 0.6B | 21.05 | 2.13 | 10.99 | 8.62 | 2/3 | 1/3 |
+| Qwen3-ASR 1.7B | 21.05 | 2.13 | 10.99 | 10.92 | 2/3 | 2/3 |
+| SenseVoice Small | 10.53 | 4.26 | 3.30 | 4.60 | 2/3 | 2/3 |
+| Whisper Large v3 Turbo | 5.26 | 6.38 | 6.04 | 3.45 | 1/3 | 1/3 |
+| Parakeet TDT V2 | 21.05 | — | — | — | — | — |
+
+The 15 synthetic requests use Microsoft David, Huihui, Hanhan and Haruka Desktop voices for 45.992 s in total. They cover 24 clean English words, 15 words in scripted conversational English, 36 Mandarin characters, 25 Japanese characters and 71 mixed units. The five mixed inputs include the four [specification examples](../spec.md#11-shiftless-voice). Numbers and regional script differences count as errors. A dash means the language lies outside the English baseline's scope.
+
+| CPU model | Clean WER | Scripted WER | Mandarin CER | Japanese CER | Mixed MER | Batch decode median / p95 (ms) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Cohere Transcribe 2 Nano | 4.17 | 0 | 22.22 | 4.00 | 18.31 | 173 / 234 |
+| Cohere Transcribe 2 | 4.17 | 0 | 22.22 | 4.00 | 32.39 | 767 / 1,270 |
+| Qwen3-ASR 0.6B | 0 | 0 | 22.22 | 0 | 29.58 | 546 / 781 |
+| Qwen3-ASR 1.7B | 0 | 0 | 22.22 | 0 | 40.85 | 1,625 / 2,051 |
+| SenseVoice Small | 4.17 | 0 | 25.00 | 4.00 | 39.44 | 178 / 269 |
+| Whisper Large v3 Turbo | 4.17 | 0 | 22.22 | 4.00 | 42.25 | 8,367 / 12,447 |
+| Parakeet TDT V2 | 4.17 | 0 | — | — | — | 196 / 356 |
+
+**Nano is the provisional CPU choice.** It retained all six language anchors and six script checks on the joined recordings. On synthetic switches it retained 5/5 English, 4/4 Mandarin and 3/4 Japanese anchors but only 1/6 exact script checks. It retained Maya, Python, asynchronous and the marked negation but missed the exact spelling of “five”. No annotated unwanted translation fired in either mixed set. These phrase checks cannot detect every translation. Raw character edit distance totaled 40 on joined speech and 28 on synthetic switches. Actual correction effort and time remain unmeasured.
+
+Changing speakers at a boundary makes switching artificial. A single error changes the public English result by 5.26 points. These small samples cannot establish the English targets or show how well a single speaker changes languages within a sentence.
+
+### Spontaneous speech and accented English
+
+The [public replay](voice-bench.md#spontaneous-speech-and-accented-english) evaluated six multilingual CPU packs on identical recordings, without editor cleanup. The first 51 clips (163.567 s) included 20 adult Mandarin-accented English readings from speechocean762 (146 words), 22 spontaneous English excerpts from ASCEND (183 words) and nine Mandarin–English excerpts (70 mixed units). The second set used 40 other mixed ASCEND clips (141.03 s, 511 mixed units). All 546 requests completed. Errors below are percentages. Decode times exclude helper launch and model load.
+
+| CPU model | Accented read WER | Conversation WER | First 9 MER | Next 40 MER | English / Mandarin anchors in next 40 | Next 40 decode median / p95 (ms) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Cohere Transcribe 2 Nano | 2.05 | 22.40 | 50.00 | 24.07 | 28 / 22 | 194 / 301 |
+| Cohere Transcribe 2 | 2.05 | 22.40 | 37.14 | 17.42 | 32 / 27 | 634 / 1,122 |
+| Qwen3-ASR 0.6B | 3.42 | 19.13 | 31.43 | 19.18 | 29 / 28 | 559 / 992 |
+| Qwen3-ASR 1.7B | 2.05 | 21.31 | 31.43 | 11.55 | 33 / 27 | 1,642 / 2,451 |
+| SenseVoice Small | 2.74 | 28.42 | 38.57 | 19.18 | 16 / 24 | 137 / 274 |
+| Whisper Large v3 Turbo | 4.79 | 33.88 | 40.00 | 29.75 | 28 / 20 | 5,974 / 9,198 |
+
+**Choose Qwen3-ASR 1.7B for spontaneous Mandarin–English dictation** when the added latency and memory are acceptable. On the 40 clips it made 59 mixed-unit errors against Nano's 123. Raw character edit distance including formatting was 218 for Qwen 1.7B, 216 for full Cohere and 296 for Nano. Qwen 0.6B gave the lowest conversational WER, still above the 10% goal. The read sample is narrow and cannot establish coverage of non-native accents. Comparison runs used the same recognition settings. Some helpers predate the addition of optional confidence reporting.
+
+For the next independent evaluation, aim for Mandarin CER ≤10%, Japanese CER ≤5%, spontaneous Mandarin–English MER ≤15% and ≥90% retention of each language's marked phrases. Check ≥95% exact marked regional spellings and zero unintended translations on annotated examples. These are provisional development goals informed by the spread above. Neither anchor matching nor edit distance measures human correction effort. The ASCEND subsets lack manual translation and script labels. Natural three-language switching, Japanese switches, regional spelling, names and time to a correct draft still need broader evaluation.
+
+### Latency and memory
+
+Batch results for the nine public requests appear below. Decode excludes model load. Working set includes mapped files and private commit can include reserved backing for pages outside the working set. Each column reports the largest observed process peak, rounded to MiB. One Parakeet request on unsupported speech failed. Timing excludes that request and includes the other non-English trials.
+
+| CPU model | Median load (ms) | Batch decode median / p95 (ms) | Peak working set (MiB) | Peak private commit (MiB) |
+| --- | ---: | ---: | ---: | ---: |
+| Cohere Transcribe 2 Nano | 90 | 417 / 849 | 664 | 896 |
+| Cohere Transcribe 2 | 313 | 2,405 / 4,568 | 2,393 | 918 |
+| Qwen3-ASR 0.6B | 267 | 1,407 / 2,951 | 1,392 | 919 |
+| Qwen3-ASR 1.7B | 456 | 4,329 / 9,289 | 2,666 | 923 |
+| SenseVoice Small | 47 | 358 / 966 | 352 | 278 |
+| Whisper Large v3 Turbo | 106 | 9,309 / 11,759 | 998 | 487 |
+| Parakeet TDT V2 | 669 | 1,301 / 10,848 | 1,200 | 667 |
+
+The optional Vulkan Nano build reported Vulkan0 for all 15 synthetic clips. Median load was 744 ms and batch decode was 8,894 / 13,250 ms median / p95. Fresh-process Vulkan was slower on this machine. GPU memory was outside the process counters.
+
+Paced CPU replay fed 20 ms blocks through the live decoding schedule. Timings include overlapping model load and cancellation of any outstanding partial. They exclude process launch, microphone buffering, Pad polling and paint. The earlier Nano baseline preceded the change to check for speech after 200 ms and collect final CPU token alternatives.
+
+| Paced set | Requests with partial | First partial median / p95 (ms) | Last block to final median / p95 (ms) |
+| --- | ---: | ---: | ---: |
+| Nano, synthetic baseline | 15/15 | 420 / 620 | 197 / 466 |
+| Nano, FLEURS baseline with joined pairs | 9/9 | 2,159 / 3,100 | 309 / 965 |
+| Nano, synthetic | 15/15 | 353 / 437 | 165 / 370 |
+| Nano, FLEURS under concurrent load | 9/9 | 2,114 / 3,188 | 546 / 1,881 |
+| Nano, FLEURS with no concurrent build | 9/9 | 2,069 / 3,168 | 429 / 743 |
+| Nano, FLEURS repeat with onset estimates | 9/9 | 2,113 / 3,148 | 386 / 748 |
+| Qwen 0.6B, synthetic | 15/15 | 707 / 949 | 897 / 1,531 |
+| Qwen 1.7B, synthetic | 15/15 | 975 / 1,866 | 1,757 / 2,371 |
+
+First partial in the table is timed from playback start, including leading silence. In the repeat each of the nine clips had a detectable [energy onset](voice-bench.md#reading-the-results). Subtracting that offset **per clip** gave 254 ms median and 2,082 ms p95 to the first hypothesis. A loud breath can precede speech and a quiet word can precede the threshold. The 500 ms goal from speech onset to a visible partial remains unverified. Nano met both finalization targets on trimmed synthetic speech and in both FLEURS replays without a build. It missed both under concurrent load.
+
+The final Nano CPU pass reported nine uncertain spans including five alternatives on synthetic speech, and three spans including two alternatives on FLEURS. Both Qwen packs returned zero scored spans on synthetic speech. Token margins are uncalibrated.
+
+In the final hidden TSF host benchmark, 13,000 mixed keys with assistance off took 88.7 µs p99 Classic and 52.4 µs p99 LLM. Space preflight took 14.7 and 19.4 µs p99 across 10,000 samples each. With delayed LLM review the mixed run took 47.0 µs p99. These tests used a local store without registering a keyboard.
+
+One warm `ShiftlessProbe.exe bench` run per edition replayed 183,500 keys each. Classic measured 13.4 µs p99 alone and 15.4 µs while Nano replayed the 28.2 s Japanese clip. LLM measured 13.2 and 15.9 µs respectively. The concurrent replay produced its first partial at 1,448 ms from playback start and finalized in 964 ms. These are engine timings. Hardware capture, visible latency and installed TSF performance still need validation. No speech helper remained after replay.
 
 ## People scenarios
 
@@ -276,7 +371,7 @@ The probe samples process counters after warming the dictionaries and before res
 
 ## Correctness
 
-The Windows Release verification passed 13 Classic and 17 LLM tests, including the optional model trials. The default LLM configuration registers 16 tests. The original performance figures above cover the engine, probe and TSF host. The separate [Playground](playground.md) measures its own process and provides a fresh set of timings on demand.
+An earlier Windows Release verification passed 13 Classic and 17 LLM tests, including the optional model trials. See [Shiftless Voice](#shiftless-voice) for the current results. The original performance figures above cover the engine, probe and TSF host. The separate [Playground](playground.md) measures its own process and provides a fresh set of timings on demand.
 
 | Suite | Coverage |
 | --- | --- |

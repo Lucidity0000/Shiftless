@@ -16,15 +16,29 @@ struct Span {
     bool operator==(const Span&) const = default;
     bool valid(View document) const;
 };
-enum class Op { key, rank, blur, pick, word, caret, select, insert, expect, at, choice, ghost, noPanel };
+enum class Op { key, rank, blur, pick, word, caret, select, insert, expect, at, choice, ghost, noPanel, dictate,
+                listen, partial, final, voicePreview, cancelVoice, acceptVoice };
 struct Action {
     Event event{};
     Text label;
     Op op=Op::key;
     Text argument{};
     std::optional<Span> range() const;
+    // Fixed final hypothesis, formatted and accepted in one synchronous step.
+    Edit dictation(const Session&,Context) const;
     bool matches(const Panel&) const;
     bool checkpoint() const;
+    bool voiceEvent() const {return op>=Op::listen;}
+};
+// Per-script state. Request IDs increase within a single synthetic run.
+// This type has no transport, microphone, profile or live editor access.
+struct VoiceReplay {
+    size_t last{},active{};
+    uint64_t anchor{};
+    Text preview;
+    bool ready{};
+    void cancel() {active=0;ready=false;preview.clear();}
+    bool step(const Action&,Session&,Context,Edit&);
 };
 struct Step {
     Text key, action, text;

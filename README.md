@@ -25,9 +25,35 @@ Open **ShiftlessPlayground.exe** in either edition. It works offline without reg
 
 ![Shiftless Playground live editor with mixed text and a ranked Japanese candidate list](docs/playground.png)
 
-Use **Ctrl+1** to inspect suggestions while typing, **Ctrl+2** to [replay 2,724 cases](docs/playground.md#scenarios) or design a custom test, and **Ctrl+3** to [measure local latency and memory](docs/benchmarks.png). Try [People](docs/playground.md#people) for everyday conversations. In **Editing**, run **Update the context** and open **Full trace** to see why changing `sushi` to `river` changes the first suggestion for `hashi` from 箸 to 橋.
+In the v0.3.0 download, use **Ctrl+1** to inspect suggestions while typing, **Ctrl+2** to [replay 2,724 cases](docs/playground.md#scenarios) or design a custom test, and **Ctrl+3** to [measure local latency and memory](docs/benchmarks.png). Try [People](docs/playground.md#people) for everyday conversations. In **Editing**, run **Update the context** and open **Full trace** to see why changing `sushi` to `river` changes the first suggestion for `hashi` from 箸 to 橋.
+
+Current source builds have 2,765 cases. The six [Dictation edits](docs/playground.md#editing-after-dictation), 20 **Voice formatting** and 15 **Voice sessions** cases use fixed transcripts and run without audio or a model. Try [live dictation](docs/playground.md#optional-live-voice) separately in an eligible Playground editor.
 
 ## Typing guide
+
+### Shiftless Voice
+
+**v0.4.0 development builds of Pad, Classic and LLM.** Voice is optional and starts only on request. The v0.3.0 downloads above predate this feature. Extract a trusted speech pack beside `ShiftlessPad.exe` so that `voice\ShiftlessSpeech.exe`, `voice\model.gguf` and `voice\vad.gguf` sit together. To create a pack from source, run the following from a UCRT64 developer shell in PowerShell.
+
+```powershell
+.\tools\build-editions.ps1
+.\tools\setup-voice.ps1 -List
+.\tools\setup-voice.ps1 -Model cohere-transcribe-2.0-nano -Package
+.\build-classic\ShiftlessPad.exe
+```
+
+Setup verifies downloaded files on first use and installs the same CPU pack into both build trees. Use `-Offline` to require cached files, `-Edition Classic` or `-Edition LLM` to target one tree, or `-Edition PackOnly` to create just a separate archive in `out`. For frequent Mandarin–English switching, add `.\tools\setup-voice.ps1 -Model qwen3-asr-1.7b -Alongside` and choose it with **Shift+F2**. It gave the [lowest error on spontaneous switches](docs/performance.md#spontaneous-speech-and-accented-english) and took longer to finalize than Nano. A smaller `qwen3-asr-0.6b` pack is also available. Move the entire `voice` folder away to disable all packs. Keep the [license files](docs/voice-models.md) with each pack. Ordinary builds and dictation work offline.
+
+1. Click **Voice**, speak for up to 30 seconds, then click **Stop**. For push-to-talk, enable **Settings → Voice → Hold Ctrl+Shift+D to talk**. Release D to stop. **Shift+F2** lets you pick hold or toggle, a shortcut letter and whether plain dictation can insert directly. The default is preview. Windows must allow desktop microphone access.
+2. Check the editable preview. **F4** and **Shift+F4** select uncertain words and known homophones. **Choices** or **Alt+Down** offers numbered alternatives, personal suggestions, identifier formats, spelling variants and the original transcript. To dictate letters, use **Settings → Voice → Spell now** or select a word in the preview and choose **Spell selection by voice**. Esc cancels a spelling correction and restores the preview.
+3. Press **Enter** or **Insert** to replace the selection or insert at the caret. **Ctrl+Z** undoes that edit. **Esc** cancels. Switching away or changing the draft discards the request. Type normally after insertion, including Tab completion and F6–F9.
+4. Use **Shift+F2** for spoken aliases, for example `shift less` → `Shiftless`. Choose a mode and optionally an application such as `notepad.exe`. Optional correction learning starts off. After two matching committed word corrections in Writing or Chat, select the word and open **Choices** to see the preferred spelling. Use the dialog to pause learning or remove preferences. Aliases and corrections stay in memory unless you enable **Save words and rankings on this PC**. Playground settings are isolated.
+
+English, Mandarin and Japanese can share an utterance. Ordinary dictation never requests translation. Check technical terms, language changes and regional characters before committing. Chinese output uses conservative cues to protect Japanese kanji. Code keeps literal wording. Incognito and passthrough disable capture. With LLM assistance enabled, **F7** rewrites, **F8** translates and **F9** proofreads the selection or preview. Applying an assisted edit still leaves the voice preview open for confirmation. **Rewrite** and **Draft a reply** can also take spoken instructions. Nothing is sent.
+
+The optional helper keeps audio in memory and runs outside the keyboard DLL. Dictation uses no clipboard, simulated keys, uploads or recording history. The [Windows keyboard](docs/windows.md#optional-voice-typing) uses the saved shortcut on activation in eligible applications. Its installed behavior still needs verification. See [measurements](docs/performance.md#shiftless-voice), [benchmarks](docs/voice-bench.md) and [remaining milestones](docs/llm-keyboard-roadmap.md#10-shiftless-voice).
+
+### Keyboard input
 
 Start with **`Hello konnichiwa,nihao!`**. It becomes **Hello こんにちは、你好！**. The first four buttons below the editor append examples. Space or punctuation commits a confident reading. Conversion consumes a Space. **Shift+Space** inserts a literal space.
 

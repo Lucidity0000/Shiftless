@@ -1,6 +1,7 @@
 #pragma once
 #include "host.h"
 #include "ranker.h"
+#include "cases.h"
 #if MORI_WITH_LLM
 #include "boundary.h"
 #endif
@@ -8,7 +9,6 @@
 
 namespace mori::play {
 using win::WindowText;
-struct Action;
 
 // One independent session per editor. The parent routes EN_CHANGE and
 // EN_SELCHANGE to refresh(), keydown to handleKey(), and a timer to poll().
@@ -41,12 +41,14 @@ public:
 
     // Script helpers include the editor's default action when Shiftless declines.
     bool play(const Action&);
+    Text replayPreview() const {return replay_.active ? replay_.preview : preview(panel());}
     void type(wchar_t ch);
     void erase();
     bool rank();
     void blur();
 private:
     Session session_;
+    VoiceReplay replay_;
 #if MORI_WITH_LLM
     assist::BoundaryReview review_;
 #endif

@@ -52,8 +52,23 @@ void checkCatalog(const std::vector<Case>& catalog) {
             ++failures;
         }
     }
-    CHECK(replays.size()>=2722);
+    CHECK(replays.size()>=2763);
+    CHECK(catalog.size()>=2765 && catalog[2724].title==L"Finish a report request" &&
+          catalog[2729].title==L"Review before accepting" && catalog[2730].group==L"Voice formatting" &&
+          catalog[2749].group==L"Voice formatting" && catalog[2750].group==L"Voice sessions");
     CHECK(std::count_if(catalog.begin(),catalog.end(),[](const Case& c){return c.group==L"People";})>=15);
+    CHECK(std::count_if(catalog.begin(),catalog.end(),[](const Case& c){return c.group==L"Dictation edits";})>=6);
+    CHECK(std::count_if(catalog.begin(),catalog.end(),[](const Case& c){
+        if (c.group!=L"Voice formatting") return false;
+        const auto steps=actions(c.keys);
+        return std::any_of(steps.begin(),steps.end(),[](const auto& step){return step.op==Op::dictate;});
+    })>=20);
+    CHECK(std::count_if(catalog.begin(),catalog.end(),[](const Case& c){
+        if (c.group!=L"Voice sessions") return false;
+        const auto steps=actions(c.keys);
+        return !steps.empty() && steps.front().op==Op::listen &&
+               std::any_of(steps.begin(),steps.end(),[](const auto& step){return step.op==Op::final;});
+    })>=15);
     CHECK(std::count_if(catalog.begin(),catalog.end(),[](const Case& c){return c.options.zhuyin;})>=200);
     CHECK(std::count_if(catalog.begin(),catalog.end(),[](const Case& c){return c.group==L"Traditional";})>=200);
     CHECK(std::any_of(catalog.begin(),catalog.end(),[](const Case& c) {
@@ -128,10 +143,39 @@ void failedOperations(const Lexicon& lex) {
     CHECK(!run(lex,c).passed);
     c.keys=L"{Word:key="+Text(121,L'x')+L"}";
     CHECK(!run(lex,c).passed);
+    for (auto token:{L"{Dictate:en}",L"{Dictate:fr:hello}",L"{Dictate:auto: }",L"{Dictate:ja:}",
+                     L"{Dictate:en:one\ntwo}",L"{Dictate:spell:?}",L"{Listen:0}",L"{Listen:x}",
+                     L"{Listen:1:2}",L"{AcceptVoice}",L"{Final:1:auto:speech}"}) {
+        c.keys=Text(token)+L"After";
+        auto result=run(lex,c,true);
+        CHECK(!result.passed && result.actual==c.left && result.failedStep==1);
+    }
+    for (auto sequence:{L"{Listen:1}",L"{CancelVoice}{Listen:1}",L"{Listen:2}",L"{Partial:1:}",L"{Partial:1:a\nb}",
+                        L"{Partial:1:part}{AcceptVoice}",L"{Final:1:en:hello}{CancelVoice}{AcceptVoice}",
+                        L"{Final:2:auto:new}",L"{Final:1:fr:bonjour}",L"{Preview:unexpected}"}) {
+        c.keys=L"{Listen:1}"+Text(sequence);
+        auto result=run(lex,c,true);
+        CHECK(!result.passed && result.actual==c.left && result.failedStep==actions(c.keys).size());
+    }
+    c.keys=L"{dIcTaTe:EN:at 3:30}";
+    c.expected=L"Before at 3:30.";
+    CHECK(run(lex,c).passed);
+    for (auto mode:{Mode::incognito,Mode::literal}) {
+        c.options.mode=mode;
+        auto result=run(lex,c,true);
+        CHECK(!result.passed && result.actual==c.left && result.failedStep==1 && c.redacted());
+    }
+    c.options.mode=Mode::writing;
+    c.selected=Text(SelectionLimit+1,L'x');
+    auto oversized=run(lex,c,true);
+    CHECK(!oversized.passed && oversized.actual==c.left+c.selected && c.redacted());
+    c.selected.clear();
     c.policy.sensitive=true;
     for (auto operation:{L"{Word:key=private}",L"{Rank}",L"{Pick:private}",L"{Blur}",
                          L"{Caret:0}",L"{Select:0:1}",L"{At:7:0}",L"{NoPanel}",
-                         L"{Expect:private}",L"{Ghost:private}",L"{Choice:private}"}) {
+                         L"{Expect:private}",L"{Ghost:private}",L"{Choice:private}",L"{Dictate:en:private}",
+                         L"{Listen:1}",L"{Partial:1:hidden}",L"{Final:1:auto:hidden}",L"{Preview:}",
+                         L"{CancelVoice}",L"{AcceptVoice}"}) {
         c.keys=L"!"+Text(operation)+L"After";
         auto result=run(lex,c,true);
         CHECK(!result.passed && result.actual==L"Before!" && result.steps.size()==2 &&
