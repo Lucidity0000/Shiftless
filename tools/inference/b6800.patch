@@ -1,0 +1,374 @@
+diff --git a/gguf.cpp b/gguf.cpp
+index 8cc4ef1..6625c78 100644
+--- a/gguf.cpp
++++ b/gguf.cpp
+@@ -13,6 +13,7 @@
+ #include <new>
+ #include <stdexcept>
+ #include <string>
++#include <utility>
+ #include <vector>
+ 
+ template <typename T>
+@@ -151,10 +152,9 @@ struct gguf_kv {
+         data_string.push_back(value);
+     }
+ 
+-    gguf_kv(const std::string & key, const std::vector<std::string> & value)
+-            : key(key), is_array(true), type(GGUF_TYPE_STRING) {
++    gguf_kv(const std::string & key, std::vector<std::string> value)
++            : key(key), is_array(true), type(GGUF_TYPE_STRING), data_string(std::move(value)) {
+         GGML_ASSERT(!key.empty());
+-        data_string = value;
+     }
+ 
+     const std::string & get_key() const {
+@@ -229,6 +229,9 @@ struct gguf_reader {
+     template <typename T>
+     bool read(std::vector<T> & dst, const size_t n) const {
+         dst.resize(n);
++        if constexpr (std::is_arithmetic_v<T> && !std::is_same_v<T, bool>) {
++            return !n || fread(dst.data(), sizeof(T), n, file) == n;
++        }
+         for (size_t i = 0; i < dst.size(); ++i) {
+             if constexpr (std::is_same<T, bool>::value) {
+                 bool tmp;
+@@ -305,7 +308,7 @@ bool gguf_read_emplace_helper(const struct gguf_reader & gr, std::vector<struct
+             GGML_LOG_ERROR("%s: encountered bad_alloc error while reading value for key '%s'\n", __func__, key.c_str());
+             return false;
+         }
+-        kv.emplace_back(key, value);
++        kv.emplace_back(key, std::move(value));
+     } else {
+         T value;
+         if (!gr.read(value)) {
+@@ -738,6 +741,8 @@ struct gguf_context * gguf_init_from_file(const char * fname, struct gguf_init_p
+         return nullptr;
+     }
+ 
++    // Avoid thousands of small reads of the embedded tokenizer on Windows.
++    setvbuf(file, nullptr, _IOFBF, 256 * 1024);
+     struct gguf_context * result = gguf_init_from_file_impl(file, params);
+     fclose(file);
+     return result;
+diff --git a/llama-context.cpp b/llama-context.cpp
+index e7526e7..d6dc996 100644
+--- a/llama-context.cpp
++++ b/llama-context.cpp
+@@ -341,7 +341,8 @@ llama_context::llama_context(
+ 
+         // reserve pp (prompt processing) graph first so that buffers are only allocated once
+         {
+-            auto * gf = graph_reserve(n_tokens, n_seqs, n_tokens, mctx.get());
++            // Shiftless requests logits only at the final position of one sequence.
++            auto * gf = graph_reserve(n_tokens, n_seqs, n_seqs, mctx.get());
+             if (!gf) {
+                 throw std::runtime_error("failed to allocate compute pp buffers");
+             }
+@@ -367,7 +368,7 @@ llama_context::llama_context(
+             //
+             // auto * gf = graph_reserve(n_tokens, 1, n_tokens, mctx.get());
+             //
+-            auto * gf = graph_reserve(n_tokens, n_seqs, n_tokens, mctx.get());
++            auto * gf = graph_reserve(n_tokens, n_seqs, n_seqs, mctx.get());
+             if (!gf) {
+                 throw std::runtime_error("failed to allocate compute pp buffers");
+             }
+@@ -521,7 +522,7 @@ bool llama_context::memory_update(bool optimize) {
+         const uint32_t n_seqs = cparams.kv_unified ? 1 : cparams.n_seq_max;
+         const uint32_t n_tokens = std::min(cparams.n_ctx, cparams.n_ubatch);
+ 
+-        auto * gf = graph_reserve(n_tokens, n_seqs, n_tokens, mctx.get());
++        auto * gf = graph_reserve(n_tokens, n_seqs, n_seqs, mctx.get());
+         if (!gf) {
+             LLAMA_LOG_ERROR("%s: failed to reserve graph after the memory update\n", __func__);
+         }
+diff --git a/llama-kv-cache.cpp b/llama-kv-cache.cpp
+index 736693e..eaf1f90 100644
+--- a/llama-kv-cache.cpp
++++ b/llama-kv-cache.cpp
+@@ -2011,7 +2011,8 @@ void llama_kv_cache_context::set_input_pos_bucket(ggml_tensor * dst, const llama
+     kv->set_input_pos_bucket(dst, ubatch);
+ }
+ 
+-uint32_t llama_kv_cache::get_padding(const llama_cparams & cparams) {
+-    // the FA kernels require padding to avoid extra runtime boundary checks
+-    return cparams.flash_attn ? 256u : 32u;
++uint32_t llama_kv_cache::get_padding(const llama_cparams &) {
++    // b6800's CPU flash attention iterates ic < nek1, one KV row at a time.
++    // Keep the separate query mask padding and omit GPU-only KV padding.
++    return 32u;
+ }
+diff --git a/llama-model-loader.cpp b/llama-model-loader.cpp
+index aa3a65f..8af5a92 100644
+--- a/llama-model-loader.cpp
++++ b/llama-model-loader.cpp
+@@ -689,7 +689,8 @@ llama_model_loader::llama_model_loader(
+                 ? format("%s[%s,%zu]", gguf_type_name(type), gguf_type_name(gguf_get_arr_type(meta.get(), i)), gguf_get_arr_n(meta.get(), i))
+                 : gguf_type_name(type);
+ 
+-            std::string value          = gguf_kv_to_str(meta.get(), i);
++            // Logging is disabled. Do not stringify hundreds of thousands of entries.
++            std::string value          = type == GGUF_TYPE_ARRAY ? "" : gguf_kv_to_str(meta.get(), i);
+             const size_t MAX_VALUE_LEN = 40;
+             if (value.size() > MAX_VALUE_LEN) {
+                 value = format("%s...", value.substr(0, MAX_VALUE_LEN - 3).c_str());
+diff --git a/llama-vocab.cpp b/llama-vocab.cpp
+index 7fffd17..211cb1e 100644
+--- a/llama-vocab.cpp
++++ b/llama-vocab.cpp
+@@ -1572,18 +1572,23 @@ struct llama_vocab::impl {
+     bool escape_whitespaces         = true;
+     bool treat_whitespace_as_suffix = false;
+ 
+-    std::unordered_map<std::string, llama_token> token_to_id;
+-    std::vector<token_data>                      id_to_token;
++    std::vector<token_data> id_to_token;
++    // A fixed hash table of IDs. The only string storage is id_to_token.
++    std::vector<llama_token> slots;
++
++    size_t token_slot(std::string_view text) const {
++        const size_t mask = slots.size() - 1;
++        size_t i = std::hash<std::string_view>{}(text) & mask;
++        while (slots[i] != LLAMA_TOKEN_NULL && id_to_token[slots[i]].text != text) {
++            i = (i + 1) & mask;
++        }
++        return i;
++    }
+ 
+     std::vector<llama_token> cache_special_tokens;
+     std::vector<std::string> cache_token_to_piece; // llama_token_to_piece(special = true);
+-    struct pair_hash {
+-        size_t operator()(const std::pair<std::string, std::string> & p) const {
+-            return std::hash<std::string>{}(p.first) ^  //create some hash for pair
+-                   (std::hash<std::string>{}(p.second) << 1);
+-        }
+-    };
+-    std::unordered_map<std::pair<std::string, std::string>, int, pair_hash> bpe_ranks;
++    // Qwen's merge i produces token 256+i. Only the split point is missing.
++    std::vector<uint16_t> bpe_splits;
+ 
+     // set of all tokens that cause "end of generation"
+     std::set<llama_token> special_eog_ids;
+@@ -1729,22 +1734,21 @@ void llama_vocab::impl::load(llama_model_loader & ml, const LLM_KV & kv) {
+                 throw std::runtime_error("cannot find tokenizer merges in model file\n");
+             }
+ 
+-            const int n_merges = gguf_get_arr_n(ctx, merges_keyidx);
+-            for (int i = 0; i < n_merges; i++) {
+-                const std::string word = gguf_get_arr_str(ctx, merges_keyidx, i);
+-                //GGML_ASSERT(unicode_cpts_from_utf8(word).size() > 0);
+-
+-                std::string first;
+-                std::string second;
+-
+-                const size_t pos = word.find(' ', 1);
+-
+-                if (pos != std::string::npos) {
+-                    first  = word.substr(0, pos);
+-                    second = word.substr(pos + 1);
++            const auto tokens = gguf_find_key(ctx, kv(LLM_KV_TOKENIZER_LIST).c_str());
++            const size_t count = gguf_get_arr_n(ctx, merges_keyidx);
++            if (tokens < 0 || gguf_get_arr_n(ctx, tokens) < count + 256) {
++                throw std::runtime_error("missing Qwen BPE tokens");
++            }
++            bpe_splits.reserve(count);
++            for (size_t i = 0; i < count; ++i) {
++                const std::string_view pair = gguf_get_arr_str(ctx, merges_keyidx, i);
++                const std::string_view word = gguf_get_arr_str(ctx, tokens, i + 256);
++                const size_t split = pair.find(' ');
++                if (split == 0 || split > UINT16_MAX || split >= word.size() ||
++                    word.substr(0, split) != pair.substr(0, split) || word.substr(split) != pair.substr(split + 1)) {
++                    throw std::runtime_error("incompatible Qwen BPE ranks");
+                 }
+-
+-                bpe_ranks.emplace(std::make_pair(first, second), i);
++                bpe_splits.push_back(static_cast<uint16_t>(split));
+             }
+ 
+             // default special tokens
+@@ -2044,6 +2048,9 @@ void llama_vocab::impl::load(llama_model_loader & ml, const LLM_KV & kv) {
+ 
+     uint32_t n_tokens = gguf_get_arr_n(ctx, token_idx);
+     id_to_token.resize(n_tokens);
++    size_t capacity = 1;
++    while (capacity < n_tokens * 3ull / 2 + 1) capacity *= 2;
++    slots.resize(capacity, LLAMA_TOKEN_NULL);
+ 
+     for (uint32_t i = 0; i < n_tokens; i++) {
+         std::string word = gguf_get_arr_str(ctx, token_idx, i);
+@@ -2052,11 +2059,13 @@ void llama_vocab::impl::load(llama_model_loader & ml, const LLM_KV & kv) {
+             word = "[EMPTY_" + std::to_string(i) + "]";
+         }
+ 
+-        token_to_id[word] = i;
+         max_token_len = std::max(max_token_len, (int) word.size());
+ 
+         auto & token_data = id_to_token[i];
+         token_data.text  = std::move(word);
++        auto & slot = slots[token_slot(token_data.text)];
++        if (slot != LLAMA_TOKEN_NULL) throw std::runtime_error("duplicate token");
++        slot = i;
+         token_data.score = scores ? scores[i] : 0.0f;
+         token_data.attr  = LLAMA_TOKEN_ATTR_NORMAL;
+ 
+@@ -2073,8 +2082,6 @@ void llama_vocab::impl::load(llama_model_loader & ml, const LLM_KV & kv) {
+             }
+         }
+     }
+-    GGML_ASSERT(id_to_token.size() == token_to_id.size());
+-
+     init_tokenizer(type);
+ 
+     // determine the newline token: LLaMA "<0x0A>" == 10 == '\n', Falcon 193 == '\n'
+@@ -2162,7 +2169,8 @@ void llama_vocab::impl::load(llama_model_loader & ml, const LLM_KV & kv) {
+         // TODO: convert scripts should provide these tokens through the KV metadata LLM_KV_TOKENIZER_...
+         //       for now, we apply this workaround to find the tokens based on their text
+ 
+-        for (const auto & t : token_to_id) {
++        for (llama_token id = 0; id < (llama_token) n_tokens; ++id) {
++            const std::pair<const std::string &, llama_token> t{id_to_token[id].text, id};
+             // find EOT token: "<|eot_id|>", "<|im_end|>", "<end_of_turn>", etc.
+             if (special_eot_id == LLAMA_TOKEN_NULL) {
+                 if (false
+@@ -2327,7 +2335,8 @@ void llama_vocab::impl::load(llama_model_loader & ml, const LLM_KV & kv) {
+             special_eog_ids.insert(special_fim_sep_id);
+         }
+ 
+-        for (const auto & t : token_to_id) {
++        for (llama_token id = 0; id < (llama_token) n_tokens; ++id) {
++            const std::pair<const std::string &, llama_token> t{id_to_token[id].text, id};
+             if (false
+                     || t.first == "<|eot_id|>"
+                     || t.first == "<|im_end|>"
+@@ -2358,7 +2367,8 @@ void llama_vocab::impl::load(llama_model_loader & ml, const LLM_KV & kv) {
+         }
+ 
+         // @ngxson : quick hack for gpt-oss, always render these tokens
+-        for (const auto & t : token_to_id) {
++        for (llama_token id = 0; id < (llama_token) n_tokens; ++id) {
++            const std::pair<const std::string &, llama_token> t{id_to_token[id].text, id};
+             if (t.first == "<|channel|>" || t.first == "<|message|>" || t.first == "<|start|>" || t.first == "<|constrain|>") {
+                 id_to_token[t.second].attr = LLAMA_TOKEN_ATTR_USER_DEFINED;
+             }
+@@ -2429,22 +2439,7 @@ void llama_vocab::impl::load(llama_model_loader & ml, const LLM_KV & kv) {
+         LLAMA_LOG_INFO("%s: special tokens cache size = %u\n", __func__, (uint32_t) cache_special_tokens.size());
+     }
+ 
+-    // build token to piece cache
+-    {
+-        size_t size_cache = 0;
+-
+-        std::vector<std::string> cache(n_tokens);
+-
+-        for (uint32_t id = 0; id < n_tokens; ++id) {
+-            cache[id] = token_to_piece_for_cache(id, true);
+-
+-            size_cache += cache[id].size();
+-        }
+-
+-        std::swap(cache_token_to_piece, cache);
+-
+-        LLAMA_LOG_INFO("%s: token to piece cache size = %.4f MB\n", __func__, size_cache / 1024.0 / 1024.0);
+-    }
++    // Shiftless uses the uncached, caller-buffer llama_token_to_piece API.
+ 
+     // Handle per token attributes
+     //NOTE: Each model customizes per token attributes.
+@@ -2467,7 +2462,7 @@ void llama_vocab::impl::load(llama_model_loader & ml, const LLM_KV & kv) {
+         };
+ 
+         auto _set_token_attr = [&] (const std::string & token, llama_token_attr attr, bool value) {
+-            _set_tokenid_attr(token_to_id.at(token), attr, value);
++            _set_tokenid_attr(vocab.text_to_token(token), attr, value);
+         };
+ 
+         std::string model_name;
+@@ -2490,7 +2485,7 @@ void llama_vocab::impl::load(llama_model_loader & ml, const LLM_KV & kv) {
+                 || _contains_any(tokenizer_pre, {"jina-v2-de", "jina-v2-es", "jina-v2-code"})
+                 || _contains_any(general_arch, {"nomic-bert-moe", "jina-bert-v3"})
+            ) {
+-            if (token_to_id.count("<mask>") == 0) {
++            if (vocab.text_to_token("<mask>") == LLAMA_TOKEN_NULL) {
+                 LLAMA_LOG_WARN("%s: Mask token is missing in vocab, please reconvert model!\n", __func__);
+             } else {
+                 _set_token_attr("<mask>", LLAMA_TOKEN_ATTR_LSTRIP, true);
+@@ -3200,7 +3195,7 @@ int32_t llama_vocab::impl::detokenize(
+ void llama_vocab::impl::print_info() const {
+     LLAMA_LOG_INFO("%s: vocab type       = %s\n",     __func__, type_name().c_str());
+     LLAMA_LOG_INFO("%s: n_vocab          = %u\n",     __func__, vocab.n_tokens());
+-    LLAMA_LOG_INFO("%s: n_merges         = %u\n",     __func__, (uint32_t) bpe_ranks.size());
++    LLAMA_LOG_INFO("%s: n_merges         = %u\n",     __func__, (uint32_t) bpe_splits.size());
+ 
+     // special tokens
+     if (special_bos_id  != LLAMA_TOKEN_NULL)    { LLAMA_LOG_INFO( "%s: BOS token        = %d '%s'\n", __func__, special_bos_id,     id_to_token.at(special_bos_id).text.c_str() );  }
+@@ -3305,23 +3300,23 @@ llama_token llama_vocab::byte_to_token(uint8_t ch) const {
+         case LLAMA_VOCAB_TYPE_SPM:
+         case LLAMA_VOCAB_TYPE_UGM: {
+             const char buf[7] = { '<', '0', 'x', hex[ch >> 4], hex[ch & 15], '>', 0 };
+-            auto token = pimpl->token_to_id.find(buf);
+-            if (token != pimpl->token_to_id.end()) {
+-                return (*token).second;
++            auto token = text_to_token(buf);
++            if (token != LLAMA_TOKEN_NULL) {
++                return token;
+             }
+             // Try to fall back to just the byte as a string
+             const char buf2[2] = { (char)ch, 0 };
+-            return pimpl->token_to_id.at(buf2);
++            return text_to_token(buf2);
+         }
+         case LLAMA_VOCAB_TYPE_WPM:
+         case LLAMA_VOCAB_TYPE_BPE: {
+-            return pimpl->token_to_id.at(unicode_byte_to_utf8(ch));
++            return text_to_token(unicode_byte_to_utf8(ch));
+         }
+         case LLAMA_VOCAB_TYPE_PLAMO2: {
+             // PLaMo-2 uses byte tokens in format <0xXX>
+             char hex_str[8];
+             snprintf(hex_str, sizeof(hex_str), "<0x%02X>", ch);
+-            return pimpl->token_to_id.at(hex_str);
++            return text_to_token(hex_str);
+         }
+         default:
+             GGML_ABORT("fatal error");
+@@ -3330,11 +3325,7 @@ llama_token llama_vocab::byte_to_token(uint8_t ch) const {
+ 
+ llama_token llama_vocab::text_to_token(const std::string & text) const {
+     GGML_ASSERT(pimpl->type != LLAMA_VOCAB_TYPE_NONE);
+-    auto it = pimpl->token_to_id.find(text);
+-    if (it != pimpl->token_to_id.end()) {
+-        return (*it).second;
+-    }
+-    return LLAMA_TOKEN_NULL;
++    return pimpl->slots[pimpl->token_slot(text)];
+ }
+ 
+ const llama_vocab::token_data & llama_vocab::get_token_data(llama_token id) const {
+@@ -3474,19 +3465,16 @@ int llama_vocab::find_bpe_rank(const std::string & token_left, const std::string
+     GGML_ASSERT(token_right.find(' ')  == std::string::npos);
+     GGML_ASSERT(token_right.find('\n') == std::string::npos);
+ 
+-    auto it = pimpl->bpe_ranks.find(std::make_pair(token_left, token_right));
+-    if (it == pimpl->bpe_ranks.end()) {
+-        return -1;
+-    }
+-
+-    return it->second;
++    const int rank = text_to_token(token_left + token_right) - 256;
++    return rank >= 0 && size_t(rank) < pimpl->bpe_splits.size() &&
++           pimpl->bpe_splits[rank] == token_left.size() ? rank : -1;
+ }
+ 
+ std::vector<std::string> llama_vocab::get_bpe_merges() const {
+-    std::vector<std::string> result(pimpl->bpe_ranks.size());
+-
+-    for (const auto & pair : pimpl->bpe_ranks) {
+-        result[pair.second] = pair.first.first + " " + pair.first.second;
++    std::vector<std::string> result(pimpl->bpe_splits.size());
++    for (size_t i = 0; i < result.size(); ++i) {
++        result[i] = pimpl->id_to_token[i + 256].text;
++        result[i].insert(pimpl->bpe_splits[i], 1, ' ');
+     }
+ 
+     return result;

@@ -1,0 +1,59 @@
+#include <windows.h>
+#include "forms.h"
+1 24 "playground.manifest"
+LANGUAGE LANG_ENGLISH, SUBLANG_ENGLISH_US
+
+CASE_DIALOG DIALOGEX 0,0,378,314
+STYLE DS_SETFONT | DS_CENTER | WS_POPUP | WS_CAPTION | WS_SYSMENU | DS_MODALFRAME
+CAPTION "Shiftless Playground   -   New test case"
+FONT 10, "Segoe UI"
+BEGIN
+    LTEXT "Case name", -1, 13,9,199,12
+    EDITTEXT FIELD_NAME, 13,22,223,16, ES_AUTOHSCROLL
+    LTEXT "Mode", -1, 247,9,117,12
+    COMBOBOX FIELD_MODE, 247,22,117,102, CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP
+    LTEXT "Before caret", -1, 13,46,109,12
+    LTEXT "Selected text", -1, 133,46,109,12
+    LTEXT "After caret", -1, 253,46,109,12
+    EDITTEXT FIELD_LEFT, 13,59,112,17, ES_AUTOHSCROLL
+    EDITTEXT FIELD_SELECTED, 133,59,112,17, ES_AUTOHSCROLL
+    EDITTEXT FIELD_RIGHT, 253,59,111,17, ES_AUTOHSCROLL
+    LTEXT "Input sequence", -1, 13,85,200,12
+    PUSHBUTTON "Insert &action...", FIELD_ACTION, 279,80,85,17
+    EDITTEXT FIELD_KEYS, 13,99,351,32, ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN | WS_VSCROLL
+    LTEXT "Type text or use {Space}, {Backspace}, {Tab}, {F6} to {F9} and {Enter}. Positions start at 0 and count UTF-16 units. Use {{ for a literal opening brace.", -1, 13,135,351,28
+    LTEXT "Expected full document, including spaces on either side of the caret", -1, 13,167,351,12
+    EDITTEXT FIELD_EXPECT,13,181,351,29, ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN | WS_VSCROLL
+    CONTROL "Automatic edits", FIELD_AUTO, "Button", BS_AUTOCHECKBOX | WS_TABSTOP, 13,218,87,14
+    CONTROL "CJK spacing", FIELD_SPACE, "Button", BS_AUTOCHECKBOX | WS_TABSTOP, 103,218,73,14
+    CONTROL "Zhuyin input", FIELD_ZHUYIN, "Button", BS_AUTOCHECKBOX | WS_TABSTOP, 179,218,112,14
+    LTEXT "Chinese output", -1, 13,239,84,12
+    COMBOBOX FIELD_CHINESE, 103,236,165,76, CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP
+    LTEXT "Custom cases last for this session. Exported results include their text. Use sample data only.", -1,13,257,355,24
+    DEFPUSHBUTTON "Add and run", IDOK, 276,282,88,21
+    PUSHBUTTON "Cancel", IDCANCEL, 193,282,75,21
+END
+
+WORD_DIALOG DIALOGEX 0,0,294,135
+STYLE DS_SETFONT | DS_CENTER | WS_POPUP | WS_CAPTION | WS_SYSMENU | DS_MODALFRAME
+CAPTION "Shiftless Playground   -   Personal word"
+FONT 10, "Segoe UI"
+BEGIN
+    LTEXT "Shortcut", -1, 12,10,82,12
+    LTEXT "Expand to", -1, 108,10,174,12
+    EDITTEXT FIELD_WORD,12,24,88,18,ES_AUTOHSCROLL
+    EDITTEXT FIELD_VALUE,108,24,174,18,ES_AUTOHSCROLL
+    LTEXT "Use Latin letters in the shortcut. Type it and press Space to expand. Words stay in this editor until you reset it.", -1,12,52,268,36
+    DEFPUSHBUTTON "Add word", IDOK,206,101,76,21
+    PUSHBUTTON "Cancel", IDCANCEL,127,101,72,21
+END
+
+COMPARE_DIALOG DIALOGEX 0,0,426,345
+STYLE DS_SETFONT | DS_CENTER | WS_POPUP | WS_CAPTION | WS_SYSMENU | DS_MODALFRAME
+CAPTION "Shiftless Playground   -   Compare settings"
+FONT 10, "Segoe UI"
+BEGIN
+    LTEXT "Each row replays the same script in a fresh session. Only the named setting changes.", FIELD_DESCRIPTION,12,11,402,20
+    EDITTEXT FIELD_RESULTS,12,32,402,270,ES_MULTILINE | ES_READONLY | WS_VSCROLL | ES_AUTOVSCROLL
+    DEFPUSHBUTTON "Close",IDOK,339,311,75,21
+END

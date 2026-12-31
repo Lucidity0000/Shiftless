@@ -1,0 +1,7 @@
+*.bin binary
+*.png binary
+*.cpp text eol=lf
+*.h text eol=lf
+*.mjs text eol=lf
+*.md text eol=lf
+*.patch text eol=lf

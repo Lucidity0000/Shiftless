@@ -1,0 +1,13 @@
+Shiftless automatic typing models
+
+LLM-jp-3-150m, Research and Development Center for Large Language Models,
+National Institute of Informatics, Japan
+https://huggingface.co/llm-jp/llm-jp-3-150m/tree/b112feef602fff752e4dac4c30af6a2c2fa41c7a
+
+MiniMind2-Small, Jingyao Gong, MiniMind
+https://huggingface.co/jingyaogong/MiniMind2-Small/tree/8c0c0de640cd532fee03d329b95a58c56591b5bc
+
+Both are distributed under the Apache License, Version 2.0.
+The license text is included in QWEN-LICENSE.txt in this directory.
+Shiftless converted the original weights to per-row INT8 and repacked the
+tokenizers for use in a read-only file mapping. No fine-tuning was applied.
